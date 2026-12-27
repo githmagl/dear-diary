@@ -161,7 +161,7 @@ void resetBaseline();
 }  // namespace deardiary_lab
 #endif  // DEARDIARY_ENABLE_LAB
 
-#define DEARDIARY_VERSION "3.8.1"  // also in pengvin/mod.toml
+#define DEARDIARY_VERSION "3.8.2"  // also in pengvin/mod.toml
 
 namespace {
 
@@ -4478,6 +4478,10 @@ void detachNonBlocking() {
 #endif
 
 }  // namespace
+
+#ifndef DEARDIARY_PENGVIN
+KEROSENE_ADDON_MANIFEST("githmagl.dear-diary", "Dear Diary", DEARDIARY_VERSION, 1);
+#endif
 
 extern "C" {
 

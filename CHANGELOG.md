@@ -1,5 +1,9 @@
 # Changelog
 
+## v3.8.2 (2026-12-27)
+- **Kerosene: ready for the Workshop**: the mission list is now in `mods/Kerosene/addons/githmagl.dear-diary/`, where the Workshop installs an addon's files. The old copy in `save_diary/` is no longer needed. The addon also carries Kerosene's manifest (id, name, version).
+- **PengVIn build**: only the version number and the archive type change (`.tar.gz`).
+
 ## v3.8.1 (2026-12-27)
 - **PengVIn build: loads on distributions with GLIBC 2.38 or later**. The 3.8.0 file asked for GLIBC 2.43. The Kerosene build only changes its version number.
 

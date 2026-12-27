@@ -2273,7 +2273,8 @@ struct Storage::Impl {
     // Missions catalog + save mission tree (hot reloaded)
     // =================================================================================================
     std::vector<fs::path> dataCandidates(const char* name) const {
-        return {diaryDir / name, diaryDir / "data" / name};
+        // Kerosene\addons\<id>\ is where the Workshop (and our zip) put it; save_diary\ is the place of 3.8.1 and earlier.
+        return {diaryDir / ".." / "addons" / "githmagl.dear-diary" / name, diaryDir / name, diaryDir / "data" / name};
     }
 
     bool loadCatalog(bool force) {

@@ -137,6 +137,29 @@ typedef struct KeroseneAddonInfoV1 {
     char version[32 + 1];
 } KeroseneAddonInfoV1;
 
+/* (ABI 1.3) A static description of your addon that tools can read from the .asi file without running it (kws inspect),
+ * and whose id Kerosene checks against kerosene_addon_info's. Put this once in one
+ * source file, at file scope, with the same id and version kerosene_addon_info gives:
+ *     KEROSENE_ADDON_MANIFEST("io.github.you.hello", "Hello", "1.0.0", 0);
+ * The last argument is the oldest addon API minor version the addon needs (as abi_minor in kerosene_addon_info). */
+typedef struct KeroseneAddonManifestV1 {
+    uint32_t magic;                  /* KEROSENE_MANIFEST_MAGIC */
+    uint32_t size;                   /* sizeof(KeroseneAddonManifestV1) */
+    uint32_t abi_major, abi_minor;
+    char id[64 + 1];
+    char name[96 + 1];
+    char version[32 + 1];
+} KeroseneAddonManifestV1;
+#define KEROSENE_MANIFEST_MAGIC 0x314D414Bu /* "KAM1" */
+#ifdef __cplusplus
+#define KEROSENE_MANIFEST_LINKAGE extern "C" KEROSENE_EXPORT
+#else
+#define KEROSENE_MANIFEST_LINKAGE KEROSENE_EXPORT
+#endif
+#define KEROSENE_ADDON_MANIFEST(id, name, version, abi_minor_)                                                           \
+    KEROSENE_MANIFEST_LINKAGE const KeroseneAddonManifestV1 kerosene_addon_manifest = {                                  \
+        KEROSENE_MANIFEST_MAGIC, sizeof(KeroseneAddonManifestV1), KEROSENE_ADDON_ABI_MAJOR, (abi_minor_), id, name, version}
+
 /* True when this Kerosene's table has the field (newer fields are missing on an older Kerosene). */
 #define KEROSENE_API_HAS(api, field) ((api)->size >= offsetof(KeroseneApiV1, field) + sizeof((api)->field))
 

@@ -79,7 +79,7 @@ mission. The mod calls the game's own code instead of imitating it, and adds wha
 1. Make sure **Kerosene** (ASI loader) is installed in your game folder.
 2. Copy the release files into your game directory:
    - `mods/DearDiary.asi`
-   - `mods/Kerosene/save_diary/missions_catalog.json`
+   - `mods/Kerosene/addons/githmagl.dear-diary/missions_catalog.json`
 3. Start the game: everything is in **Pause > Game**. The settings are in Kerosene (**`F4`**).
 
 On **PengVIn** (Linux) use the native mod instead: [`pengvin/README.md`](pengvin/README.md).
