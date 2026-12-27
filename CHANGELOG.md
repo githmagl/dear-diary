@@ -1,0 +1,34 @@
+# Changelog
+
+## v3.8.0 (2026-12-27)
+- **License**: GPLv3 with credit terms ([`NOTICE.md`](NOTICE.md)).
+- **PengVIn (Linux) build**: `pengvin/` builds the same sources as a native ABI v1.6 mod (`libdear_diary.so`): Save Vault, Mission Replay, QuickSave / Savegame+, IT/EN interface and screenshots, without Kerosene or D3D12 hooks. See [`pengvin/README.md`](pengvin/README.md).
+- **Fixed, both builds: crash while scrolling fast through the list**: each preview now gets a texture of its own and swaps it in, instead of rebuilding the one the render thread may be reading.
+- **Fixed, both builds: a Savegame+ loaded from the game stayed at the plain save**: the saved checkpoint was started before the load had begun, and the load wiped it; it now waits for the loaded game.
+- **Fixed, both builds: black screen after dying in a resumed mission** (*Resume Story* and *Savegame+*): the mission now restarts from the checkpoint, as in the normal story.
+- **Kerosene: Resume Story restarted the mission from its beginning on some PCs**: Dear Diary assumed a fixed thread-local slot for the game; it now finds the right one.
+- **Mission Replay hides the missions the game has no working replay id for**, instead of failing after the choice.
+- **After a load the mission waits for your first input** (the game keeps the character in a pose until then): a message now says so.
+- **Kerosene: messages now follow the interface language**: some of them, and the save card, were in Italian only.
+- **Load Game looks and works like the game's own screens, both builds**: vanilla rows (title, kind, date), title and tab strip; `LB`/`RB` move through the tabs both ways, `L3` flips the order, `Y` opens the options on every row. The game itself handles these buttons now, not our controller polling.
+- **`A` asks before loading**: *Load the checkpoint*, *Load the base save* or *Cancel* for a Savegame+; *Load* or *Cancel* for the others. Delete asks too.
+- **The picture follows the focused row exactly**, also while a direction is held.
+- **PengVIn build**: Replay character, loadout and mode are in `Pause > PengVIn > Mods > Dear Diary`, no longer in pages of ours; the *Gamepad Shortcuts* setting is gone because it has nothing left to switch.
+
+## v3.7 (2026-12-22)
+
+### Native `fwui` Save Vault & Mission Replay Overhaul
+- **Runtime TXD (`dd_diary_txd` / `dd_preview`)**: native RAGE 9 runtime TextureDictionary registration with in-place `grcTexture` updates (`CreateTextureFromPixels` arg #10), rendering 896×840 composite cards (D3D12 screenshot + Leonida minimap with live coordinate pin + high-DPI details card) directly inside `fwui` `UIImage` elements.
+- **Help-style 2-Column Layout**: both *Load Game* and *Mission Replay* (chapters, side missions, per-mission checkpoints) use a clean split layout (left scrollable list + right live TXD preview card).
+- **Instant `LB`/`RB` Tabs & `L3` Sort Flip (0 ms)**: nested `fwui` tab subscreens (*All, Favorites, Completion %, Locations, Missions*) and inverted-sort subscreens allow instant switching inside the Pause Menu without reopening Pause.
+- **Mission & Checkpoint Guide Integration**: mission descriptions, contacts, locations, and per-checkpoint notes from `missions_catalog.json` displayed live on focus, with optional `tools/fetch-guide-shots.py` for user-fetched thumbnails.
+- **Bilingual UI (EN / IT)**: automatic OS language detection, `DEARDIARY_LANG=en|it` override, and Kerosene `F4` language selector.
+- **Clean Packaging & Sanitization**: MIT `LICENSE`, updated `.gitignore`, scrubbed local paths/hostnames, and clean public release archive.
+
+## v3.4 – v3.6
+- Native `fwui` *Mission Replay* injected directly into `SCRN_PauseMenu` via `UiEventMgr::Post` and RBF reader factory detours (zero external overlay windows or input hooks).
+- Native *Save Game* (with mid-mission **Savegame+** checkpoint capture) and *Load Game* integration inside `Pause > Game`.
+- Story Resume mode (`Y`), character selector (*Auto / Lucia / Jason*), and weapon loadout presets (*Vanilla / Pistol / Assault / Arsenal / Stealth*).
+
+## v3.0 – v3.3
+- 100% standalone `DearDiary.asi` (embedded C++ storage vault, D3D12 Present zero-flash screenshot capture, BitBlt fallback, rolling autosave retention, 72h trash, and automatic checkpoint recording).

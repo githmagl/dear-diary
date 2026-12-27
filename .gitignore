@@ -1,0 +1,15 @@
+build/
+**/__pycache__/
+*.pyc
+*.obj
+*.pdb
+*.exp
+*.lib
+*.tmp.*
+
+# Third-party guide screenshots (downloaded optionally by user via tools/fetch-guide-shots.py)
+data/guide_shots/
+
+# Raw E2E capture dumps (keep only curated docs screenshots shots/0*.png)
+shots/tour*/
+shots/*.log
