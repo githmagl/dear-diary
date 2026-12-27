@@ -1,5 +1,8 @@
 # Changelog
 
+## v3.8.1 (2026-12-27)
+- **PengVIn build: loads on distributions with GLIBC 2.38 or later**. The 3.8.0 file asked for GLIBC 2.43. The Kerosene build only changes its version number.
+
 ## v3.8.0 (2026-12-27)
 - **License**: GPLv3 with credit terms ([`NOTICE.md`](NOTICE.md)).
 - **PengVIn (Linux) build**: `pengvin/` builds the same sources as a native ABI v1.6 mod (`libdear_diary.so`): Save Vault, Mission Replay, QuickSave / Savegame+, IT/EN interface and screenshots, without Kerosene or D3D12 hooks. See [`pengvin/README.md`](pengvin/README.md).

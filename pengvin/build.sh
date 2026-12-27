@@ -17,7 +17,8 @@ SDK_INC="$KEROSENE_SRC/sdk/vicehook/inc"
 [ -f "$MOD_INC/pengvin_mod.h" ] || { echo "pengvin_mod.h not found: set PENGVIN_SRC" >&2; exit 1; }
 [ -f "$SDK_INC/natives.h" ] || { echo "ViceHook SDK not found: set KEROSENE_SRC" >&2; exit 1; }
 
-FLAGS=(-std=c++17 -O2 -g -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -DDEARDIARY_PENGVIN=1
+# -fno-math-errno: sqrt inline, or a build on a new distro asks for GLIBC 2.43
+FLAGS=(-std=c++17 -O2 -g -fPIC -fno-math-errno -fvisibility=hidden -fvisibility-inlines-hidden -DDEARDIARY_PENGVIN=1
        -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable -Wno-attributes -Wno-ignored-attributes -Wno-unknown-pragmas
        -Ipengvin/compat -Ipengvin/include -Iinclude -isystem "$MOD_INC" -isystem "$SDK_INC")
 "$CXX" --version | grep -qi clang || FLAGS+=(-fno-gnu-unique)
@@ -45,3 +46,7 @@ cp pengvin/mod.toml pengvin/README.md LICENSE NOTICE.md "$MOD/"
 cp data/missions_catalog.json "$MOD/data/"
 [ -f "$KEROSENE_SRC/data/locations.txt" ] && cp "$KEROSENE_SRC/data/locations.txt" "$MOD/data/"  # CC BY 4.0, credited in its header
 echo "built $MOD"
+
+# The oldest GLIBC a player needs: 2.38 (Ubuntu 24.04, Fedora 39, Debian 13, Bazzite)
+need=$(objdump -T "$OUT/DearDiary/libdear_diary.so" | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1)
+[ "$(printf '%s\n' "$need" GLIBC_2.38 | sort -V | tail -1)" = GLIBC_2.38 ] || { echo "libdear_diary.so needs $need, newer than GLIBC_2.38" >&2; exit 1; }

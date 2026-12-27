@@ -161,7 +161,7 @@ void resetBaseline();
 }  // namespace deardiary_lab
 #endif  // DEARDIARY_ENABLE_LAB
 
-#define DEARDIARY_VERSION "3.8.0"  // also in pengvin/mod.toml
+#define DEARDIARY_VERSION "3.8.1"  // also in pengvin/mod.toml
 
 namespace {
 
