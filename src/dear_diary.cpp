@@ -161,7 +161,7 @@ void resetBaseline();
 }  // namespace deardiary_lab
 #endif  // DEARDIARY_ENABLE_LAB
 
-#define DEARDIARY_VERSION "3.8.2"  // also in pengvin/mod.toml
+#define DEARDIARY_VERSION "3.8.3"  // also in pengvin/mod.toml
 
 namespace {
 
@@ -4660,7 +4660,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
                  ? "Dear Diary " DEARDIARY_VERSION " by githmagl ready (Vault + Pages + Search + Checkpoints + Replay Missioni + D3D12 shots)"
                  : g_storage.savesRootStatus() == deardiary_storage::SavesRootStatus::Ambiguous
                        ? "Dear Diary " DEARDIARY_VERSION " by githmagl ready in SAFE MODE: multiple save folders found (save manually once or set saves_root= in save_diary\\config.ini)"
-                       : "Dear Diary " DEARDIARY_VERSION " by githmagl ready in SAFE MODE: GTA VI saves folder not found (set saves_root= in save_diary\\config.ini)");
+                       : "Dear Diary " DEARDIARY_VERSION " by githmagl ready in SAFE MODE: saves folder not found (set saves_root= in save_diary\\config.ini)");
     return KEROSENE_OK;
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 githmagl - Dear Diary, https://github.com/githmagl/dear-diary (additional terms: NOTICE.md)
 // pengvin_mod_entry: checks the host, puts the data files in place, starts the addon and its worker.
+#include <cstddef>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -13,6 +14,14 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+// The whole ABI v1.6 table, `abi` in mod.toml: the mod needs its regions, code and pause_menu. Not sizeof: a build
+// with a newer pengvin_mod.h would refuse the older PengVIn versions that mod.toml promises.
+constexpr size_t kHostSizeV1_6 = 1624;
+static_assert(sizeof(pengvin_host_api_t) >= kHostSizeV1_6, "pengvin_mod.h older than ABI v1.6");
+static_assert(offsetof(pengvin_host_api_t, regions) + sizeof(pengvin_host_api_t::regions) <= kHostSizeV1_6 &&
+              offsetof(pengvin_host_api_t, code) + sizeof(pengvin_host_api_t::code) <= kHostSizeV1_6 &&
+              offsetof(pengvin_host_api_t, pause_menu) + sizeof(pengvin_host_api_t::pause_menu) <= kHostSizeV1_6, "not in ABI v1.6");
 
 bool sameContent(const fs::path& a, const fs::path& b) {
     std::error_code ec;
@@ -85,8 +94,7 @@ void onShutdown(uintptr_t) {
 
 extern "C" __attribute__((visibility("default"))) bool pengvin_mod_entry(const pengvin_host_api_t* host,
                                                                           pengvin_mod_callbacks_t* callbacks) {
-    // ABI v1.6 whole: the mod needs regions, code, pause_menu.
-    if (!host || !callbacks || host->abi_version != PENGVIN_MOD_ABI_VERSION || host->size < sizeof(pengvin_host_api_t)) return false;
+    if (!host || !callbacks || host->abi_version != PENGVIN_MOD_ABI_VERSION || host->size < kHostSizeV1_6) return false;
     try {
         ddp::setHost(host);
         if (host->title_timestamp != deardiary_rva::kGameBuild1021)

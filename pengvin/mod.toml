@@ -1,7 +1,7 @@
 name = "Dear Diary"
-version = "3.8.2"
+version = "3.8.3"
 author = "githmagl"
-description = "Save Vault, QuickSave and mission checkpoints on the game's own Load Game and Mission Replay pages (English / Italian)."
+description = "Save Vault, QuickSave and mission checkpoints on the title's own Load Game and Mission Replay pages (English / Italian)."
 library = "libdear_diary.so"
 abi = "1.6"
 enabled = false

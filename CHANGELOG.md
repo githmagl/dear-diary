@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.8.3 (2026-12-28)
+
+- PengVIn: the mod now starts on PengVIn 0.3.1 and 0.3.2 too. 3.8.2 asked for 0.3.3 by mistake and the launcher said
+  "mod refused initialization". Nothing else changed.
+
 ## v3.8.2 (2026-12-27)
 - **Kerosene: ready for the Workshop**: the mission list is now in `mods/Kerosene/addons/githmagl.dear-diary/`, where the Workshop installs an addon's files. The old copy in `save_diary/` is no longer needed. The addon also carries Kerosene's manifest (id, name, version).
 - **PengVIn build**: only the version number and the archive type change (`.tar.gz`).

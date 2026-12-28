@@ -16,6 +16,8 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "pengvin_mod.h"
 
@@ -123,7 +125,14 @@ int main(int argc, char** argv) {
     pengvin_host_api_t old = h;
     old.size = offsetof(pengvin_host_api_t, fibers);
     check(!entry(&old, &cb), "an older host is refused");
-    check(entry(&h, &cb), "entry");
+    h.size = 1624;  // PengVIn 0.3.1, ABI v1.6: the oldest one mod.toml promises
+    // The table ends where an unreadable page starts: reading past it crashes here.
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    char* mem = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    mprotect(mem + page, page, PROT_NONE);
+    auto* shortHost = reinterpret_cast<pengvin_host_api_t*>(mem + page - h.size);
+    std::memcpy(static_cast<void*>(shortHost), &h, h.size);
+    check(entry(shortHost, &cb), "entry on the oldest host");
     check(cb.tick && cb.shutdown, "callbacks set");
 
     for (int i = 0; i < 400; ++i) {  // 20 s at most, until the Vault has read the saves

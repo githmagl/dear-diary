@@ -3,6 +3,7 @@
 // ddp.h on the PengVIn host table: guarded memory, title threads, folders, playthrough check.
 #include "internal.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -43,7 +44,9 @@ std::string fileText(const fs::path& p) {
 const pengvin_host_api_t* host() { return g_host; }
 
 void setHost(const pengvin_host_api_t* api) {
-    g_hostCopy = *api;
+    // An older PengVIn has a shorter table: read only what it has, the rest stays zero.
+    g_hostCopy = pengvin_host_api_t{};
+    std::memcpy(&g_hostCopy, api, std::min<size_t>(api->size, sizeof(g_hostCopy)));
     g_host = &g_hostCopy;
 }
 

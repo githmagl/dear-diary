@@ -1,6 +1,6 @@
 # Dear Diary for PengVIn
 
-The Linux build of Dear Diary for PengVIn 0.3.1 (mod interface 1.6), on the game's own pages:
+The Linux build of Dear Diary for PengVIn 0.3.1 or newer (mod interface 1.6), on the game's own pages:
 
 - `Pause > Game > Load Game`: the Save Vault, with screenshot, map and details of every save. LB / RB change tab, L3 flips the
   order, A asks before loading (checkpoint or base save), Y opens the options
