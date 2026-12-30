@@ -198,6 +198,7 @@ void detachNoWait();
 void tick(uint64_t nowMs, const HostState& host);    // worker loop: events, launches, menu / layout rebuilds
 void markDirty();                                    // request menu/layout rebuild (e.g. vault changed)
 void setEnglish(bool english);                       // switch UI language (EN / IT) and trigger rebuild
+void setReplaceSaveLoad(bool replace);              // Save Vault or the game's own Save / Load pages (any thread)
 void setShowAllMissions(bool showAll);               // toggle spoiler filter (any thread) and trigger rebuild
 Status status();
 
@@ -290,8 +291,8 @@ bool matchesFilter(const deardiary_storage::CatalogMissionItem& m, int filter);
 // choice wins. Returns kCharAny when nothing is imposed.
 uint8_t effectiveChar(uint8_t missionDefault, uint8_t choice, bool storyResume);
 
-constexpr size_t kSavesPerTab = 18;  // rows per list and page of the Vault (each row costs ~10 fwui objects, 10 lists)
-constexpr int kSaveTabs = 5;  // All, Favorites, %, Locations, Missions
+constexpr size_t kSavesPerTab = 15;  // rows per list and page of the Vault (each row costs ~10 fwui objects, 12 lists)
+constexpr int kSaveTabs = 6;  // All, Favorites, Manual, %, Locations, Missions
 
 struct Options {
     uint8_t charChoice = deardiary_storage::kCharAny;

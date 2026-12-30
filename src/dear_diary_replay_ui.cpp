@@ -872,7 +872,7 @@ struct Builder::Impl {
                 if (tabRow) lineKids->kids.insert(lineKids->kids.begin(), fromText(kSortIconText));
                 paneKids.kids.push_back(std::move(line));
             }
-            // The lists of the other tabs must not take input: hidden alone, all five answered every button at once.
+            // The lists of the other tabs must not take input: hidden alone, all of them answered every button at once.
             Node split = makeSplitPane(stackProto, tabRow ? p.tabs[ti].rows : p.rows, p.previewTxd, p.previewTex, ti, uid, slim);
             for (size_t i = 0; i < split.kids.size(); ++i) {
                 if (split.kids[i].name != "SpecializedLayoutParams") continue;
@@ -1830,11 +1830,11 @@ bool buildMenu(std::vector<CatalogMissionItem> catalog, const std::vector<SaveIt
             return r;
         };
 
-        // Build sorted index lists for all 5 tabs in BOTH standard and inverted sort orders
+        // Build sorted index lists for all tabs in BOTH standard and inverted sort orders
         std::vector<size_t> allIdx(totalSaves);
         for (size_t i = 0; i < totalSaves; ++i) allIdx[i] = i;
 
-        auto buildTabLists = [&](bool inverted, std::vector<size_t> outIdx[5]) {
+        auto buildTabLists = [&](bool inverted, std::vector<size_t> outIdx[kSaveTabs]) {
             // Tab 0: All (newest first by default, oldest first when inverted)
             outIdx[0] = allIdx;
             if (inverted) std::reverse(outIdx[0].begin(), outIdx[0].end());
@@ -1842,15 +1842,19 @@ bool buildMenu(std::vector<CatalogMissionItem> catalog, const std::vector<SaveIt
             outIdx[1].clear();
             for (size_t i : outIdx[0])
                 if (saves[i].starred) outIdx[1].push_back(i);
-            // Tab 2: Completion %
-            outIdx[2] = allIdx;
-            std::stable_sort(outIdx[2].begin(), outIdx[2].end(), [&](size_t a, size_t b) {
+            // Tab 2: Manual: what the player saved, menu saves and QuickSaves
+            outIdx[2].clear();
+            for (size_t i : outIdx[0])
+                if (!saves[i].isCheckpoint && saves[i].kind != "autosave") outIdx[2].push_back(i);
+            // Tab 3: Completion %
+            outIdx[3] = allIdx;
+            std::stable_sort(outIdx[3].begin(), outIdx[3].end(), [&](size_t a, size_t b) {
                 const double pa = parsePct(saves[a].pct), pb = parsePct(saves[b].pct);
                 return inverted ? (pa < pb) : (pa > pb);
             });
-            // Tab 3: Locations (by district/neighborhood, e.g. La Perle, Ambrosia)
-            outIdx[3] = allIdx;
-            std::stable_sort(outIdx[3].begin(), outIdx[3].end(), [&](size_t a, size_t b) {
+            // Tab 4: Locations (by district/neighborhood, e.g. La Perle, Ambrosia)
+            outIdx[4] = allIdx;
+            std::stable_sort(outIdx[4].begin(), outIdx[4].end(), [&](size_t a, size_t b) {
                 auto locKey = [&](const SaveItem& sv) {
                     const std::string& p = !sv.district.empty() ? sv.district
                                          : (!sv.region.empty() ? sv.region : sv.place);
@@ -1860,9 +1864,9 @@ bool buildMenu(std::vector<CatalogMissionItem> catalog, const std::vector<SaveIt
                 if (la.empty() != lb.empty()) return !la.empty();
                 return inverted ? (la > lb) : (la < lb);
             });
-            // Tab 4: Missions
-            outIdx[4] = allIdx;
-            std::stable_sort(outIdx[4].begin(), outIdx[4].end(), [&](size_t a, size_t b) {
+            // Tab 5: Missions
+            outIdx[5] = allIdx;
+            std::stable_sort(outIdx[5].begin(), outIdx[5].end(), [&](size_t a, size_t b) {
                 auto mKey = [&](const SaveItem& sv) {
                     return toLowerAscii(!sv.mission.empty() ? sv.mission : sv.title);
                 };
@@ -1872,7 +1876,7 @@ bool buildMenu(std::vector<CatalogMissionItem> catalog, const std::vector<SaveIt
             });
         };
 
-        std::vector<size_t> tabIdx[2][5];
+        std::vector<size_t> tabIdx[2][kSaveTabs];
         buildTabLists(false, tabIdx[0]);
         buildTabLists(true, tabIdx[1]);
 
@@ -1889,20 +1893,21 @@ bool buildMenu(std::vector<CatalogMissionItem> catalog, const std::vector<SaveIt
         const std::string subBack = simple("dd_back_sub", Action::kSubBack);
         simple("dd_tab", Action::kSelectSaveTab);  // posted by the tab strip
 
-        const char* const tabNames[5] = {tr(en, "All", "Tutti"), tr(en, "Favorites", "Preferiti"), "%",
-                                         tr(en, "Locations", "Luoghi"), tr(en, "Missions", "Missioni")};
+        const char* const tabNames[kSaveTabs] = {tr(en, "All", "Tutti"), tr(en, "Favorites", "Preferiti"),
+                                                 tr(en, "Manual", "Manuali"), "%",
+                                                 tr(en, "Locations", "Luoghi"), tr(en, "Missions", "Missioni")};
         const std::string newest = tr(en, "Newest first", "Dal pi\xC3\xB9 recente"),
                           oldest = tr(en, "Oldest first", "Dal meno recente");
-        const std::string orders[2][5] = {
-            {newest, newest, tr(en, "Highest completion first", "Dal completamento pi\xC3\xB9 alto"),
+        const std::string orders[2][kSaveTabs] = {
+            {newest, newest, newest, tr(en, "Highest completion first", "Dal completamento pi\xC3\xB9 alto"),
              tr(en, "By location, A-Z", "Per luogo, A-Z"), tr(en, "By mission, A-Z", "Per missione, A-Z")},
-            {oldest, oldest, tr(en, "Lowest completion first", "Dal completamento pi\xC3\xB9 basso"),
+            {oldest, oldest, oldest, tr(en, "Lowest completion first", "Dal completamento pi\xC3\xB9 basso"),
              tr(en, "By location, Z-A", "Per luogo, Z-A"), tr(en, "By mission, Z-A", "Per missione, Z-A")}};
 
         std::string header = tr(en, "Load Game", "Carica partita");
         if (totalPages > 1) header += " (" + std::to_string(pageNum) + "/" + std::to_string(totalPages) + ")";
 
-        // SS_DD_Load holds the five lists; its child SS_DD_Load_Inv holds them the other way round (L3).
+        // SS_DD_Load holds the lists of the tabs; its child SS_DD_Load_Inv holds them the other way round (L3).
         for (int inv = 0; inv < 2; ++inv) {
             const std::string sfx = inv ? "_Inv" : "";
             layout::Page pg;
@@ -1944,6 +1949,7 @@ bool buildMenu(std::vector<CatalogMissionItem> catalog, const std::vector<SaveIt
                 if (idxs.empty()) {
                     layout::Row empty;
                     empty.label = ti == 1 ? tr(en, "No favorite saves yet", "Nessun salvataggio tra i Preferiti")
+                                  : ti == 2 ? tr(en, "No manual saves yet", "Nessun salvataggio manuale")
                                           : tr(en, "No saves in Vault", "Nessun salvataggio nel Vault");
                     addRow(std::move(empty));
                 }
@@ -2844,6 +2850,7 @@ HostState g_host;
 std::atomic<bool> g_loadScreenActive{false};
 std::atomic<bool> g_replaySplitActive{false};
 std::atomic<int> g_hostRunOptions{-1};  // setRunOptions: char | loadout << 8 | story << 16, -1 = nothing new
+std::atomic<int> g_replaceSlPending{-1};  // setReplaceSaveLoad: 0 = off, 1 = on, -1 = unchanged
 std::atomic<int> g_showAllPending{-1};  // setShowAllMissions: 0 = off, 1 = on, -1 = unchanged
 std::vector<std::string> g_replayNavStack;
 // Worker thread only
@@ -3261,6 +3268,10 @@ void setEnglish(bool english) {
     }
 }
 
+void setReplaceSaveLoad(bool replace) {
+    g_replaceSlPending.store(replace ? 1 : 0, std::memory_order_release);
+}
+
 void setShowAllMissions(bool showAll) {
     g_showAllPending.store(showAll ? 1 : 0, std::memory_order_release);
 }
@@ -3297,6 +3308,11 @@ void tick(uint64_t nowMs, const HostState& host) {
         g_opt.loadout = uint8_t((run >> 8) & 0xFF);
         g_opt.storyMode = (run >> 16) != 0;
         g_menuDirty = true;
+    }
+    if (const int sl = g_replaceSlPending.exchange(-1, std::memory_order_acq_rel); sl >= 0 && g_cfg.replaceSaveLoad != (sl != 0)) {
+        g_cfg.replaceSaveLoad = sl != 0;
+        g_menuDirty.store(true, std::memory_order_release);
+        logf("fwui: Save Vault in Save / Load = %s", sl ? "ON" : "OFF");
     }
     if (const int sa = g_showAllPending.exchange(-1, std::memory_order_acq_rel); sa >= 0) {
         const bool want = sa != 0;
@@ -3381,6 +3397,7 @@ void detachNoWait() {}
 void tick(uint64_t, const HostState&) {}
 void markDirty() {}
 void setEnglish(bool) {}
+void setReplaceSaveLoad(bool) {}
 void setShowAllMissions(bool) {}
 Status status() { return Status{}; }
 

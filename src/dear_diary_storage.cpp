@@ -1017,7 +1017,12 @@ std::string containerDirName(const std::string& slotName) {
 }
 
 std::string buildLarpManifest(const std::string& slotName) {
-    const std::string parts[4] = {slotName, slotName, "Save Game Data", "Save Game Header"};
+    return buildLarpManifest(slotName, {kBlobData, kBlobHeader});
+}
+
+std::string buildLarpManifest(const std::string& slotName, const std::vector<std::string>& blobNames) {
+    std::vector<std::string> parts{slotName, slotName};
+    parts.insert(parts.end(), blobNames.begin(), blobNames.end());
     std::string out;
     for (const std::string& p : parts) {
         uint32_t n = uint32_t(p.size());
@@ -1028,6 +1033,21 @@ std::string buildLarpManifest(const std::string& slotName) {
         out += p;
     }
     return out;
+}
+
+std::vector<std::string> manifestBlobNames(const std::string& m) {
+    std::vector<std::string> parts;
+    for (size_t at = 0; at < m.size();) {
+        if (m.size() - at < 4) return {};
+        uint32_t len = 0;
+        for (int i = 3; i >= 0; --i) len = (len << 8) | (unsigned char)m[at + size_t(i)];
+        at += 4;
+        if (len > m.size() - at) return {};
+        parts.push_back(m.substr(at, len));
+        at += len;
+    }
+    if (parts.size() < 3) return {};
+    return {parts.begin() + 2, parts.end()};
 }
 
 bool isValidSlotName(const std::string& s) {
@@ -1543,8 +1563,9 @@ struct CpItem {
 struct VerSizes {
     bool has0 = false, has1 = false, hasM = false;
     uint64_t s0 = 0, s1 = 0, sm = 0;
+    std::vector<uint64_t> more;  // blobs 2.. (added by the runner or by other mods)
     bool operator==(const VerSizes& o) const {
-        return has0 == o.has0 && has1 == o.has1 && hasM == o.hasM && s0 == o.s0 && s1 == o.s1 && sm == o.sm;
+        return more == o.more && has0 == o.has0 && has1 == o.has1 && hasM == o.hasM && s0 == o.s0 && s1 == o.s1 && sm == o.sm;
     }
 };
 
@@ -2836,14 +2857,49 @@ struct Storage::Impl {
     // =================================================================================================
     // Vault
     // =================================================================================================
+    // Blob names of a container version; blob i is the file i. Runners sort the blobs by name and other mods may add
+    // their own, so "0" is not always the game's data. No readable manifest: the game's own two blobs.
+    static std::vector<std::string> blobNames(const fs::path& vdir) {
+        std::string m;
+        std::vector<std::string> names;
+        if (fsx::readFile(vdir / "manifest", m)) names = detail::manifestBlobNames(m);
+        if (names.size() < 2) names = {detail::kBlobData, detail::kBlobHeader};
+        return names;
+    }
+    // The same for a Vault copy: up to 3.8.3 only the files 0 and 1 were copied, whatever the manifest said.
+    static std::vector<std::string> vaultBlobNames(const fs::path& d) {
+        std::vector<std::string> names = blobNames(d);
+        for (size_t i = 0; i < names.size(); ++i)
+            if (!fsx::pathExists(d / std::to_string(i))) names.resize(i);
+        return names;
+    }
+    // Index of the blob holding the game's data (magic "ASAV"), by name first; -1 = none.
+    static int dataBlob(const fs::path& d, const std::vector<std::string>& names) {
+        int found = -1;
+        for (size_t i = 0; i < names.size(); ++i) {
+            std::string head;
+            if (!fsx::readFile(d / std::to_string(i), head, 4) || head != "ASAV") continue;
+            if (names[i] == detail::kBlobData) return int(i);
+            if (found < 0) found = int(i);
+        }
+        return found;
+    }
+
+    // Marks a Vault copy whose data was not recognised when it was made: complete and verified, but without "ASAV".
+    static constexpr const char* kUnrecognised = "unrecognised";
+
     bool vaultCompleteOnDisk(const std::string& id) const {
         if (!isSafeId(id)) return false;
-        fs::path d = vaultDir / fs::u8path(id);
-        uint64_t s0 = 0, s1 = 0;
-        if (!fsx::fileSize(d / "0", s0) || !fsx::fileSize(d / "1", s1) || s0 == 0 || s1 == 0) return false;
-        std::string head;
-        if (!fsx::readFile(d / "0", head, 4) || head != "ASAV") return false;
-        return true;
+        const fs::path d = vaultDir / fs::u8path(id);
+        const std::vector<std::string> names = vaultBlobNames(d);
+        if (names.size() < 2) return false;
+        if (fsx::pathExists(d / kUnrecognised)) return names.size() == blobNames(d).size();
+        const int data = dataBlob(d, names);
+        const auto header = std::find(names.begin(), names.end(), detail::kBlobHeader);
+        if (data < 0 || header - names.begin() == data) return false;
+        if (header == names.end()) return names.size() == blobNames(d).size();  // other names: nothing missing is enough
+        uint64_t size = 0;
+        return fsx::fileSize(d / std::to_string(header - names.begin()), size) && size != 0;
     }
     bool isVaultOk(const std::string& id) const { return vaultOk.count(id) > 0; }
 
@@ -2852,17 +2908,32 @@ struct Storage::Impl {
         v.has0 = fsx::fileSize(vdir / "0", v.s0);
         v.has1 = fsx::fileSize(vdir / "1", v.s1);
         v.hasM = fsx::fileSize(vdir / "manifest", v.sm);
-        return v.has0 && v.has1;
+        const size_t count = blobNames(vdir).size();
+        bool all = v.has0 && v.has1;
+        for (size_t i = 2; i < count && all; ++i) {
+            uint64_t size = 0;
+            all = fsx::fileSize(vdir / std::to_string(i), size);
+            v.more.push_back(size);
+        }
+        return all;
+    }
+
+    // A Vault copy and a container version (either order) with the same blobs, judged by name and size.
+    static bool sameBlobSizes(const fs::path& a, const fs::path& b) {
+        const std::vector<std::string> names = vaultBlobNames(a);
+        if (names.size() < 2 || names != vaultBlobNames(b)) return false;
+        for (size_t i = 0; i < names.size(); ++i) {
+            uint64_t sa = 0, sb = 0;
+            if (!fsx::fileSize(a / std::to_string(i), sa) || !fsx::fileSize(b / std::to_string(i), sb) || sa != sb) return false;
+        }
+        return true;
     }
 
     static bool blobsEqual(const fs::path& a, const fs::path& b) {
-        for (const char* fn : {"0", "1"}) {
-            uint64_t sa = 0, sb = 0;
-            if (!fsx::fileSize(a / fn, sa) || !fsx::fileSize(b / fn, sb) || sa != sb) return false;
-        }
-        for (const char* fn : {"0", "1"}) {
+        if (!sameBlobSizes(a, b)) return false;
+        for (size_t i = 0, n = vaultBlobNames(a).size(); i < n; ++i) {
             std::string da, db;
-            if (!fsx::readFile(a / fn, da) || !fsx::readFile(b / fn, db) || da != db) return false;
+            if (!fsx::readFile(a / std::to_string(i), da) || !fsx::readFile(b / std::to_string(i), db) || da != db) return false;
         }
         return true;
     }
@@ -2911,11 +2982,27 @@ struct Storage::Impl {
         return it == state.end() ? -1 : it->second;
     }
 
+    static std::string describeBlobs(const fs::path& vdir, const std::vector<std::string>& names) {
+        std::string out;
+        for (size_t i = 0; i < names.size(); ++i) {
+            uint64_t size = 0;
+            fsx::fileSize(vdir / std::to_string(i), size);
+            std::string head;
+            fsx::readFile(vdir / std::to_string(i), head, 4);
+            char hex[12] = "";
+            for (size_t k = 0; k < head.size() && k < 4; ++k) std::snprintf(hex + 2 * k, 3, "%02X", unsigned((unsigned char)head[k]));
+            out += (i ? ", " : "") + std::to_string(i) + "=" + sanitizeField(names[i].substr(0, 60)) + " " + std::to_string(size) + " bytes " + hex;
+        }
+        return out;
+    }
+
     // Copy one container version into vault/<id>/ (via <id>.partial, flushed + verified). P0-2.
     VaultResult vaultVersion(const std::string& cname, int vnum, const fs::path& vdir) {
         VaultResult r;
+        const std::vector<std::string> names = blobNames(vdir);
+        const int data = dataBlob(vdir, names);
         std::string head;
-        fsx::readFile(vdir / "0", head, 0x180);
+        if (data >= 0) fsx::readFile(vdir / std::to_string(data), head, 0x180);
         r.hdr = parseAsavHeader(head);
         const std::string prefix = cname.substr(0, cname.find('~'));
         r.slot = isValidSlotName(r.hdr.slot) ? r.hdr.slot : (isValidSlotName(prefix) ? prefix : "");  // P2-28
@@ -2942,7 +3029,8 @@ struct Storage::Impl {
         // slot-agnostic so a copy whose header slot was rejected (P2-28) still matches)
         const std::string pfx = tsPart + "_";
         for (const SaveEntry& e : entries) {
-            if (startsWith(e.id, pfx) && e.id != r.id && isVaultOk(e.id) && blobsEqual(vaultDir / fs::u8path(e.id), vdir)) {
+            // without a header the time is the folder's, which a mount renews: only the content tells
+            if ((!r.hdr.valid || startsWith(e.id, pfx)) && e.id != r.id && isVaultOk(e.id) && blobsEqual(vaultDir / fs::u8path(e.id), vdir)) {
                 r.ok = true;
                 r.existing = true;
                 r.id = e.id;
@@ -2951,7 +3039,7 @@ struct Storage::Impl {
         }
         // dedupe 3: a mounted copy of a save that pruning already moved to trash/ (not a new save)
         for (const auto& kv : trashed) {
-            if (startsWith(kv.first, pfx) && blobsEqual(kv.second, vdir)) {
+            if ((!r.hdr.valid || startsWith(kv.first, pfx)) && blobsEqual(kv.second, vdir)) {
                 r.ok = r.existing = r.inTrash = true;
                 r.id = kv.first;
                 return r;
@@ -2967,14 +3055,23 @@ struct Storage::Impl {
             return r;
         }
         bool ok = true;
-        for (const char* fn : {"0", "1", "manifest"}) {
-            fs::path src = vdir / fn;
-            if (std::strcmp(fn, "manifest") == 0 && !fsx::pathExists(src)) continue;
-            if (!fsx::copyFileVerified(src, partial / fn)) {
-                logf("vault: copy/verify FAILED for %s/%s (source changing, disk full or I/O error)", r.id.c_str(), fn);
+        std::vector<std::string> files;
+        for (size_t i = 0; i < names.size(); ++i) files.push_back(std::to_string(i));
+        for (const char* fn : {"blobs", "manifest"})  // "blobs": blob count, newer runners only
+            if (fsx::pathExists(vdir / fn)) files.push_back(fn);
+        for (const std::string& fn : files) {
+            if (!fsx::copyFileVerified(vdir / fn, partial / fn)) {
+                logf("vault: copy/verify FAILED for %s/%s (source changing, disk full or I/O error)", r.id.c_str(), fn.c_str());
                 ok = false;
                 break;
             }
+        }
+        if (ok && data < 0) {
+            ok = fsx::writeFileDurable(partial / kUnrecognised, "no blob starts with ASAV\n");
+            logf("vault: %s/v%d has no save data we recognise, copied as it is (%s)", cname.c_str(), vnum,
+                 describeBlobs(vdir, names).c_str());
+        } else if (ok && (data != 0 || names.size() != 2)) {
+            logf("vault: %s/v%d holds %s", cname.c_str(), vnum, describeBlobs(vdir, names).c_str());
         }
         if (ok) {
             fsx::flushDir(partial);
@@ -3137,6 +3234,35 @@ struct Storage::Impl {
         return true;
     }
 
+    // Seconds of the time in an id ("20261229_062814_..."), only good for differences; -1 = not an id of ours.
+    static int64_t idSeconds(const std::string& id) {
+        std::tm t{};
+        if (id.size() < 16 || std::sscanf(id.c_str(), "%4d%2d%2d_%2d%2d%2d_", &t.tm_year, &t.tm_mon, &t.tm_mday, &t.tm_hour, &t.tm_min, &t.tm_sec) != 6)
+            return -1;
+        t.tm_year -= 1900;
+        t.tm_mon -= 1;
+        t.tm_isdst = -1;
+        return int64_t(std::mktime(&t));
+    }
+
+    // Autosaves written less than kAutosaveBurstSec after the one kept before them. A few seconds apart they hold the
+    // same moment, and a burst would push every older autosave out of the Vault. The newest one always stays.
+    std::set<std::string> autosaveBursts(const std::set<std::string>& prot) const {
+        std::set<std::string> out;
+        const SaveEntry* newest = nullptr;
+        for (const SaveEntry& e : entries)
+            if (!newest && inferKind(e) == "autosave") newest = &e;
+        int64_t last = -1;
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {  // oldest first
+            if (inferKind(*it) != "autosave") continue;
+            const int64_t t = idSeconds(it->id);
+            if (t < 0) continue;
+            if (last >= 0 && t - last < kAutosaveBurstSec && &*it != newest && !prot.count(it->id)) out.insert(it->id);
+            else last = t;
+        }
+        return out;
+    }
+
     void pruneAutosaves() {
         if (pruningDisabled) {
             logf("pruning skipped: safe mode (metadata was corrupt/suspicious this session)");
@@ -3145,13 +3271,15 @@ struct Storage::Impl {
         int keepN = autosaveKeep;
         if (keepN != 1 && keepN != 2 && keepN != 5 && keepN != 10) keepN = 5;
         const std::set<std::string> prot = protectedIds();
+        const std::set<std::string> burst = autosaveBursts(prot);
         int autoSeen = 0;
         std::vector<SaveEntry> kept;
         int pruned = 0;
         for (const SaveEntry& e : entries) {
             if (inferKind(e) == "autosave" && !isStarred(e.id)) {
-                ++autoSeen;
-                if (autoSeen > keepN && !prot.count(e.id)) {
+                const bool inBurst = burst.count(e.id) > 0;
+                if (!inBurst) ++autoSeen;
+                if ((inBurst || autoSeen > keepN) && !prot.count(e.id)) {
                     if (moveToTrash(e)) {
                         vaultOk.erase(e.id);
                         kinds.erase(e.id);
@@ -3280,7 +3408,7 @@ struct Storage::Impl {
             VerSizes b;
             if (!statVersion(vdir, b) || !(a == b)) return false;
             int64_t newest = 0;
-            for (const char* fn : {"0", "1", "manifest"}) newest = std::max(newest, fsx::unixMtime(vdir / fn));
+            for (const fs::path& f : fsx::listDir(vdir)) newest = std::max(newest, fsx::unixMtime(f));
             if (newest > unixNow() - 2) return false;  // written in the last ~1.5-2 s: still being saved
             settled = true;
         }
@@ -3312,11 +3440,7 @@ struct Storage::Impl {
                 fs::path vd;
                 if (mit != mounted.end() && isVaultOk(mit->second)) vd = vaultDir / fs::u8path(mit->second);
                 else if (mit != mounted.end() && trashed.count(mit->second)) vd = trashed[mit->second];
-                if (!vd.empty()) {
-                    uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
-                    safe = fsx::fileSize(vd / "0", a0) && fsx::fileSize(vd / "1", a1) && fsx::fileSize(vdir / "0", b0) &&
-                           fsx::fileSize(vdir / "1", b1) && a0 == b0 && a1 == b1;
-                }
+                if (!vd.empty()) safe = sameBlobSizes(vd, vdir);
                 if (!safe) {
                     VaultResult vr = vaultVersion(cname, maxV, vdir);  // dedupes against the vault
                     if (!vr.ok) {
@@ -3337,6 +3461,15 @@ struct Storage::Impl {
         return true;
     }
 
+    // The manifest names the slot; the blob names stay those of the save. A "blobs" file must agree with it, or the
+    // runner takes the version for a broken one.
+    static bool writeMountFiles(const fs::path& staging, const std::string& slot, const std::vector<std::string>& names) {
+        const uint32_t n = uint32_t(names.size());
+        const std::string count{char(n & 0xFF), char((n >> 8) & 0xFF), char((n >> 16) & 0xFF), char((n >> 24) & 0xFF)};
+        if (fsx::pathExists(staging / "blobs") && !fsx::writeFileDurable(staging / "blobs", count)) return false;
+        return fsx::writeFileDurable(staging / "manifest", buildLarpManifest(slot, names));
+    }
+
     bool mountOne(const std::string& slot, const std::string& id) {
         const std::string cname = containerDirName(slot);
         const fs::path cdir = savesRoot / fs::u8path(cname);
@@ -3350,8 +3483,11 @@ struct Storage::Impl {
         fs::path final = cdir / fs::u8path("v" + std::to_string(vnum));
         fsx::removeAll(staging);
         if (!fsx::createDirs(staging)) return false;
-        bool ok = fsx::copyFileVerified(vsrc / "0", staging / "0") && fsx::copyFileVerified(vsrc / "1", staging / "1") &&
-                  fsx::writeFileDurable(staging / "manifest", buildLarpManifest(slot));
+        const std::vector<std::string> names = vaultBlobNames(vsrc);
+        bool ok = names.size() >= 2;
+        for (size_t i = 0; i < names.size() && ok; ++i)
+            ok = fsx::copyFileVerified(vsrc / std::to_string(i), staging / std::to_string(i));
+        ok = ok && writeMountFiles(staging, slot, names);
         if (ok) fsx::flushDir(staging);
         if (!ok || !fsx::moveDir(staging, final)) {
             fsx::removeAll(staging);
@@ -3370,10 +3506,7 @@ struct Storage::Impl {
         scanVersions(cdir, maxV, vdirOut);
         if (maxV < 0 || maxV > stateOf(cname)) return false;
         if (!isVaultOk(id)) return false;
-        const fs::path vd = vaultDir / fs::u8path(id);
-        uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
-        return fsx::fileSize(vd / "0", a0) && fsx::fileSize(vd / "1", a1) && fsx::fileSize(vdirOut / "0", b0) &&
-               fsx::fileSize(vdirOut / "1", b1) && a0 == b0 && a1 == b1;
+        return sameBlobSizes(vaultDir / fs::u8path(id), vdirOut);
     }
 
     // Puts an already verified version dir (moved out of another slot) into `slot`: same staging + rename
@@ -3390,7 +3523,7 @@ struct Storage::Impl {
         fs::path final = cdir / fs::u8path("v" + std::to_string(vnum));
         fsx::removeAll(staging);
         if (!fsx::moveDir(movedVdir, staging)) return false;
-        bool ok = fsx::writeFileDurable(staging / "manifest", buildLarpManifest(slot));
+        bool ok = writeMountFiles(staging, slot, vaultBlobNames(staging));
         if (ok) fsx::flushDir(staging);
         if (!ok || !fsx::moveDir(staging, final)) {
             fsx::removeAll(staging);  // the vault copy is the source of truth: the caller falls back to a copy
@@ -3467,7 +3600,7 @@ struct Storage::Impl {
                 if (!safeRemoveContainer(child, name, prefix)) blocked.insert(prefix);
             }
         }
-        // 2. mount new/changed slots: untouched (0, 1) blobs + vanilla manifest
+        // 2. mount new/changed slots: untouched blobs + manifest naming the slot
         std::map<std::string, std::string> newMounted;
         for (const auto& kv : desired) {
             const std::string& slot = kv.first;
@@ -5380,7 +5513,7 @@ struct Storage::Impl {
             ++p.stableHits;
             const bool manifestOk = vs.hasM || t - p.firstSeenMs >= 10000;
             if (p.stableHits < 1 || !manifestOk) continue;
-            if (!vs.hasM) logf("%s/v%d: no manifest after 10 s, vaulting 0+1 only", ci.cname.c_str(), ci.maxV);
+            if (!vs.hasM) logf("%s/v%d: no manifest after 10 s, vaulting blobs 0 and 1 only", ci.cname.c_str(), ci.maxV);
             VaultResult vr = vaultVersion(ci.cname, ci.maxV, ci.vdir);
             if (!vr.ok) {
                 p.stableHits = 0;

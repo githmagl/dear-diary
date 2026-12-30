@@ -395,8 +395,8 @@ int main() {
         const layout::Page* pInv = findPage("SS_DD_Load_Inv");
         const layout::Page* pCh3 = findPage("SS_DD_Ch_3");
         CHECK(p1 && pInv && pCh3);
-        CHECK(p1->split && p1->tabOf.empty() && p1->flipSubscreen == "SS_DD_Load_Inv" && p1->parent.empty() && p1->tabs.size() == 5);
-        CHECK(pInv->split && pInv->tabOf == "SS_DD_Load" && pInv->flipSubscreen == "fwuiExitSubscreen" && pInv->parent == "SS_DD_Load" && pInv->tabs.size() == 5);
+        CHECK(p1->split && p1->tabOf.empty() && p1->flipSubscreen == "SS_DD_Load_Inv" && p1->parent.empty() && p1->tabs.size() == 6);
+        CHECK(pInv->split && pInv->tabOf == "SS_DD_Load" && pInv->flipSubscreen == "fwuiExitSubscreen" && pInv->parent == "SS_DD_Load" && pInv->tabs.size() == 6);
         CHECK(p1->previewTxd == "dd_diary_txd" && p1->previewTex == "dd_preview");
         CHECK(pCh3->split && pCh3->previewTxd == "dd_diary_txd" && pCh3->previewTex == "dd_preview");
         CHECK(menu.pagePreviews.count("SS_DD_Ch_3") == 1 && !menu.pagePreviews["SS_DD_Ch_3"].empty());
@@ -441,6 +441,29 @@ int main() {
             CHECK(del->rows.size() == 2 && actionOf(del->rows[0].event)->kind == model::Action::kSubBack &&
                   actionOf(del->rows[1].event)->kind == model::Action::kDeletePicked);
         }
+        // Manual: what the player saved, no autosaves and no checkpoints
+        for (const layout::Page* pg : {p1, pInv}) {
+            CHECK(pg->tabs[2].label == "Manuali");
+            for (const layout::Row& r : pg->tabs[2].rows) {
+                if (r.date.empty()) continue;
+                const SaveItem& sv = menu.saves[size_t(actionOf(r.event)->cp)];
+                CHECK(!sv.isCheckpoint && sv.kind != "autosave");
+            }
+        }
+        // the game's own Save / Load: no page and no event of ours there, Mission Replay as before
+        {
+            model::Options o2 = opt;
+            o2.replaceSaveLoad = false;
+            model::Menu m2;
+            CHECK(model::buildMenu(cat, {}, o2, m2));
+            CHECK(m2.layout.saveEntry.event.empty() && m2.layout.loadEntry.subscreen.empty() && m2.layout.loadEntry.event.empty());
+            bool chapter = false;
+            for (const auto& p : m2.layout.pages) {
+                CHECK(p.name.rfind("SS_DD_Load", 0) != 0 && p.name.rfind("SS_DD_Ask", 0) != 0);
+                chapter |= p.name == "SS_DD_Ch_3";
+            }
+            CHECK(chapter && m2.layout.entry.label == menu.layout.entry.label);
+        }
         // the other order is the same list the other way round
         {
             const SaveItem &a = menu.saves[size_t(actionOf(p1->tabs[0].rows[0].event)->cp)],
@@ -472,8 +495,8 @@ int main() {
             CHECK(pEn && pEn->header.find("Load Game") != std::string::npos);
         }
 
-        // Window 2 (offset 18 -> page 2/12 with Prev window action)
-        opt.savePageOffset = 18;
+        // Window 2 (offset 15 -> page 2/14 with Prev window action)
+        opt.savePageOffset = model::kSavesPerTab;
         model::Menu menu2;
         CHECK(model::buildMenu(cat, saves, opt, menu2));
         bool sawPrevWin = false;
@@ -483,7 +506,7 @@ int main() {
         const layout::Page* p2 = nullptr;
         for (const auto& p : menu2.layout.pages)
             if (p.name == "SS_DD_Load") p2 = &p;
-        CHECK(p2 && p2->header.find("(2/12)") != std::string::npos);
+        CHECK(p2 && p2->header.find("(2/14)") != std::string::npos);
         if (!vanilla.empty()) {
             layout::Builder bld;
             std::string berr;

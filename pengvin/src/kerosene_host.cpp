@@ -85,6 +85,12 @@ const Text kTexts[] = {
      "Shows every mission in Mission Replay, including unfinished ones (spoilers). Off: only completed missions and recorded checkpoints.",
      "Mostra tutte le missioni",
      "Mostra tutte le missioni in Replay Missioni, anche quelle non ancora finite (spoiler). Spento: solo missioni finite e checkpoint registrati."},
+    {"Save Vault in Save / Load", "replace_save_load", "Save Vault in Save / Load",
+     "On: Pause > Game > Save and Load open the Save Vault. Off: the game's own pages; Mission Replay stays. "
+     "Applies from the next time you pause.",
+     "Save Vault in Salva / Carica",
+     "Acceso: Pausa > Partita > Salva e Carica aprono il Save Vault. Spento: le pagine del gioco; Replay Missioni resta. "
+     "Vale dalla prossima pausa."},
     {"Replay Character", "replay_character", "Mission Replay: Character",
      "Who you play as when you start a checkpoint. Auto: the mission's own character.", "Replay Missioni: personaggio",
      "Con chi giochi quando avvii un checkpoint. Auto: il personaggio della missione."},

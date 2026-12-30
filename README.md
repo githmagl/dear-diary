@@ -45,10 +45,11 @@ mission. The mod calls the game's own code instead of imitating it, and adds wha
 
 **Load Game**
 - List on the left; picture, map position, mission, place, completion and time of the selected save on the right.
-- Tabs with `LB` / `RB`: *All*, *Favorites*, *Completion %*, *Locations*, *Missions*. `L3` flips the order.
+- Tabs with `LB` / `RB`: *All*, *Favorites*, *Manual*, *Completion %*, *Locations*, *Missions*. `L3` flips the order.
 - `A` asks before loading: checkpoint or base save for a Savegame+. `Y` opens favorite and delete; deleted saves stay in the
   trash for 72 hours.
 - QuickSave key (`F2`) and autosave history.
+- *Save Vault in Save / Load* in the settings: off brings back the game's own pages, Mission Replay stays.
 
 **Mission Replay**
 - Chapters, story and side missions, with their playable checkpoints and your own pictures.
@@ -78,9 +79,9 @@ mission. The mod calls the game's own code instead of imitating it, and adds wha
 
 1. Make sure **Kerosene** (ASI loader) is installed in your game folder.
 2. Copy the release files into your game directory:
-   - `mods/DearDiary.asi`
+   - `mods/DearDiary.asi`, **in the same folder as `Kerosene.asi`** and only there (not in `Kerosene/addons`)
    - `mods/Kerosene/addons/githmagl.dear-diary/missions_catalog.json`
-3. Start the game: everything is in **Pause > Game**. The settings are in Kerosene (**`F4`**).
+3. Start the game: everything is in **Pause > Game**. The settings are in Kerosene (**`F4`** > *Addons* > *Dear Diary*).
 
 On **PengVIn** (Linux) use the native mod instead: [`pengvin/README.md`](pengvin/README.md).
 
@@ -96,7 +97,7 @@ The previews are your own: Dear Diary takes a picture when you save and when you
 | :--- | :--- |
 | **`A` / Enter** | Load the selected save (asks: checkpoint, base save or cancel) / Open chapter / Launch checkpoint |
 | **`Y`** | Save options (Favorite / Delete) · Story Resume on checkpoints |
-| **`LB` / `RB`** | Previous / next Save Vault tab (*All, Favorites, %, Locations, Missions*) |
+| **`LB` / `RB`** | Previous / next Save Vault tab (*All, Favorites, Manual, %, Locations, Missions*) |
 | **`L3` (Left Stick)** | Instant sort flip (*Standard ↔ Inverted*) |
 | **`B` / Esc** | Back |
 | **`F2`** (in-world) | Instant QuickSave (configurable in `F4`) |
@@ -119,6 +120,7 @@ bash pengvin/build.sh
 bash tools/tests/run_native_replay.sh
 bash tools/tests/run_catalog_playable.sh
 bash tools/tests/run_save_safety.sh
+bash tools/tests/run_game_image.sh
 ```
 
 ---

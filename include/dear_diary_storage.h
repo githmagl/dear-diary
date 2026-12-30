@@ -47,6 +47,7 @@ constexpr int kLabelMaxLen = 60;           // code points
 constexpr int kActiveMissionsMax = 4;      // names in index.txt column 21
 constexpr int kCheckpointKeepAuto = 40;    // unpinned (not starred, not manual) checkpoints kept
 constexpr int kQuickSaveTagWindowMs = 15000;
+constexpr int kAutosaveBurstSec = 30;      // autosaves closer than this to the one before are one moment
 constexpr int kTrashRetentionHours = 72;   // pruned autosaves stay recoverable this long
 constexpr int kSafetyBackupMaxKeep = 10;   // pre-resume safety backups kept (rotation never deletes the last good copy)
 
@@ -389,6 +390,10 @@ namespace detail {
 uint64_t fnv1a64(const std::string& s);
 std::string containerDirName(const std::string& slotName);  // SARC0003~<fnv1a64 hex16>
 std::string buildLarpManifest(const std::string& slotName);  // u32-LE length-prefixed strings
+std::string buildLarpManifest(const std::string& slotName, const std::vector<std::string>& blobNames);
+std::vector<std::string> manifestBlobNames(const std::string& manifest);  // file i holds blob i; empty = not a manifest
+inline constexpr const char* kBlobData = "Save Game Data";
+inline constexpr const char* kBlobHeader = "Save Game Header";
 bool isValidSlotName(const std::string& s);                  // ^SARC\d{4}$
 bool isSafeId(const std::string& id);                        // [A-Za-z0-9_.-], no "..", not empty
 

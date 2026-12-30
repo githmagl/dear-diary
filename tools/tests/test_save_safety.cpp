@@ -6,6 +6,7 @@
 #include "dear_diary_capture.h"
 #include "dear_diary_storage.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -36,7 +37,7 @@ static int g_ok = 0, g_fail = 0;
         }                                                                        \
     } while (0)
 
-static void quietLog(const char*) {}
+static void quietLog(const char* m) { if (std::getenv("DD_TEST_LOG")) std::fprintf(stderr, "   %s\n", m); }
 
 static std::string readAll(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
@@ -605,6 +606,179 @@ static void testSymlinksToSameFolderCertain(const fs::path& base) {
     st.shutdown();
 }
 
+// A container as a runner writes it: blobs sorted by name, file i = blob i, plus the blob count of newer runners.
+static void writeNamedBlobs(const fs::path& guid, const std::string& slot, int ver, std::vector<std::pair<std::string, std::string>> blobs) {
+    std::sort(blobs.begin(), blobs.end());
+    const fs::path vdir = guid / detail::containerDirName(slot) / ("v" + std::to_string(ver));
+    std::vector<std::string> names;
+    for (size_t i = 0; i < blobs.size(); ++i) {
+        names.push_back(blobs[i].first);
+        writeAll(vdir / std::to_string(i), blobs[i].second);
+    }
+    writeAll(vdir / "blobs", std::string{char(blobs.size()), 0, 0, 0});
+    writeAll(vdir / "manifest", makeBinaryManifest(slot, names));
+}
+
+// What a runner reads back from the newest version of a slot; empty = it refuses the version.
+static std::vector<std::pair<std::string, std::string>> runnerReads(const fs::path& guid, const std::string& slot) {
+    const fs::path cdir = guid / detail::containerDirName(slot);
+    const int v = newestVersionIn(cdir);
+    if (v < 0) return {};
+    const fs::path vdir = cdir / ("v" + std::to_string(v));
+    const std::string m = readAll(vdir / "manifest");
+    const auto names = detail::manifestBlobNames(m);
+    if (m != detail::buildLarpManifest(slot, names)) return {};
+    if (fs::exists(vdir / "blobs") && readAll(vdir / "blobs") != std::string{char(names.size()), 0, 0, 0}) return {};
+    std::vector<std::pair<std::string, std::string>> out;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (!fs::exists(vdir / std::to_string(i))) return {};
+        out.push_back({names[i], readAll(vdir / std::to_string(i))});
+    }
+    return out;
+}
+
+static std::vector<SaveEntry> entriesOf(Storage& st) {
+    std::vector<SaveEntry> es;
+    std::vector<CheckpointRec> cs;
+    ArmedRec armed;
+    PageState ps;
+    MapBounds mb;
+    st.getSnapshot(es, cs, armed, ps, mb);
+    return es;
+}
+
+static void testBlobsOfOtherMods(const fs::path& base) {
+    std::fprintf(stderr, "-- testBlobsOfOtherMods\n");
+    clearEnvVars();
+    const fs::path larpData = base / "t8_larp";
+    const fs::path guid = larpData / "7952987A" / "saves" / "0009000000000001" / "00000000-0000-0000-0000-00007952987a";
+    const fs::path diary = base / "t8_diary";
+    setenv("LARP_DATA_DIR", larpData.string().c_str(), 1);
+
+    // "A mod" sorts before the game's blobs, "Trainer" after them; the third save holds nothing we recognise.
+    const std::string dataA = makeAsav("SARC0000", "MissionA", 1760000100u, 25.5f), dataB = makeAsav("SARC0001", "MissionB", 1760000200u, 50.f);
+    const std::vector<std::pair<std::string, std::string>> a = {{"A mod", "MOD-A"}, {"Save Game Data", dataA}, {"Save Game Header", "HDR-A"}},
+                                                           b = {{"Save Game Data", dataB}, {"Save Game Header", "HDR-B"}, {"Trainer", ""}},
+                                                           c = {{"Save Game Data", "XXXX-C"}, {"Save Game Header", "HDR-C"}};
+    writeNamedBlobs(guid, "SARC0000", 12, a);
+    writeNamedBlobs(guid, "SARC0001", 1, b);
+    writeNamedBlobs(guid, "SARC0002", 1, c);
+
+    LivePos lp;
+    std::string idA, idB, idC;
+    {
+        Storage st;
+        CHECK(st.init(diary, base / "none.txt"));
+        for (int i = 0; i < 3; ++i) st.pollNewSaves(lp, nullptr);
+        const auto es = entriesOf(st);
+        CHECK(es.size() == 3);
+        for (const SaveEntry& e : es) (e.slot == "SARC0000" ? idA : e.slot == "SARC0001" ? idB : idC) = e.id;
+        for (const SaveEntry& e : es) {
+            if (e.id == idA) CHECK(e.mission == "MissionA" && e.pct == "25.50%" && e.timestamp.rfind("2025-10-09", 0) == 0);
+            if (e.id == idB) CHECK(e.mission == "MissionB");
+            if (e.id == idC) CHECK(e.mission.empty());
+        }
+        CHECK(readAll(diary / "vault" / idA / "2") == "HDR-A");
+        CHECK(fs::exists(diary / "vault" / idC / "unrecognised"));
+
+        // Everything out of the slots and back again: copied from the Vault, blob for blob
+        auto mountedAll = [&] {
+            std::vector<std::vector<std::pair<std::string, std::string>>> got;
+            for (int i = 0; i < 14; ++i) {
+                char slot[16];
+                std::snprintf(slot, sizeof slot, "SARC%04d", i);
+                if (const auto r = runnerReads(guid, slot); !r.empty()) got.push_back(r);
+            }
+            CHECK(got.size() == 3);
+            for (const auto& want : {a, b, c}) CHECK(std::count(got.begin(), got.end(), want) == 1);
+        };
+        st.setStarredOnly(true);
+        CHECK(runnerReads(guid, "SARC0000").empty());
+        st.setStarredOnly(false);
+        mountedAll();
+        // Our own mounted copies are not new saves, not even the one without a header (its folder time is new)
+        for (int i = 0; i < 3; ++i) st.pollNewSaves(lp, nullptr);
+        CHECK(entriesOf(st).size() == 3);
+
+        // A newer save shifts the page: containers are moved, not copied
+        writeNamedBlobs(guid, "SARC0014", 1, {{"Save Game Data", makeAsav("SARC0014", "MissionD", 2000000000u, 60.f)}, {"Save Game Header", "HDR-D"}});
+        for (int i = 0; i < 3; ++i) st.pollNewSaves(lp, nullptr);
+        CHECK(entriesOf(st).size() == 4);
+        st.ensurePageMounted();
+        const std::string idD = entriesOf(st).front().id;
+        CHECK(!runnerReads(guid, "SARC0000").empty() && runnerReads(guid, "SARC0000")[1].second == "HDR-D");
+        bool ok = false;
+        st.deleteEntry(idD, &ok);
+        CHECK(ok);
+        st.ensurePageMounted();
+        mountedAll();
+        st.shutdown();
+    }
+    // Copies made by 3.8.3 lack the third blob: B's extra one is lost but the save is whole, A's header is not there
+    fs::remove(diary / "vault" / idA / "2");
+    fs::remove(diary / "vault" / idB / "2");
+    {
+        Storage st;
+        CHECK(st.init(diary, base / "none.txt"));
+        for (const SaveEntry& e : entriesOf(st)) CHECK(e.inVault == (e.id != idA));
+        // the slot still holds A whole: it goes back to the Vault before the slot is touched
+        for (int i = 0; i < 3; ++i) st.pollNewSaves(lp, nullptr);
+        int whole = 0;
+        for (const SaveEntry& e : entriesOf(st))
+            whole += e.id != idA && e.inVault && e.mission == "MissionA" && readAll(diary / "vault" / e.id / "2") == "HDR-A";
+        CHECK(whole == 1);
+        st.shutdown();
+    }
+    {
+        Storage st;
+        CHECK(st.init(diary, base / "none.txt"));
+        for (const SaveEntry& e : entriesOf(st)) CHECK(e.inVault == (e.id != idA));
+        st.shutdown();
+    }
+}
+
+static void testAutosaveBurst(const fs::path& base) {
+    std::fprintf(stderr, "-- testAutosaveBurst\n");
+    clearEnvVars();
+    const fs::path larpData = base / "t9_larp";
+    const fs::path guid = larpData / "7952987A" / "saves" / "0009000000000001" / "00000000-0000-0000-0000-00007952987a";
+    const fs::path diary = base / "t9_diary";
+    setenv("LARP_DATA_DIR", larpData.string().c_str(), 1);
+    writePlayerVersion(guid, 1, "PLAYER");  // the folder is there from the start
+    Storage st;
+    CHECK(st.init(diary, base / "none.txt"));
+    CHECK(st.savesRootFound());
+    LivePos lp;
+    int ver = 0;
+    auto autosave = [&](uint32_t ts) {
+        writeSarcVersion(guid, "SARC0015", ++ver, "Auto", ts);
+        for (int i = 0; i < 3; ++i) st.pollNewSaves(lp, nullptr);
+    };
+    auto versions = [&] {  // newest first
+        std::string out;
+        for (const SaveEntry& e : entriesOf(st)) out += e.ver + " ";
+        return out;
+    };
+    const uint32_t t0 = 1760000000u;
+    for (uint32_t m = 0; m < 4; ++m) autosave(t0 + m * 300);  // v1..v4, five minutes apart
+    CHECK(versions() == "v4 v3 v2 v1 ");
+    for (uint32_t i = 0; i < 6; ++i) autosave(t0 + 1200 + 2 * i);  // v5..v10, one every two seconds
+    CHECK(versions() == "v10 v5 v4 v3 v2 ");  // one of the burst, the newest, and the older ones still there
+    CHECK(fs::exists(diary / "vault" / entriesOf(st).front().id / "0"));
+    autosave(t0 + 1500);
+    CHECK(versions() == "v11 v5 v4 v3 v2 ");
+    // a favorite is never dropped
+    autosave(t0 + 1502);
+    st.toggleStar(entriesOf(st).front().id);
+    autosave(t0 + 1504);
+    autosave(t0 + 1506);
+    CHECK(versions().rfind("v14 v12 v11 ", 0) == 0);
+    size_t inTrash = 0;
+    for (const auto& d : fs::directory_iterator(diary / "trash")) inTrash += fs::exists(d.path() / "vault" / "0");
+    CHECK(inTrash + entriesOf(st).size() == size_t(ver));  // dropped ones are in the trash, none is lost
+    st.shutdown();
+}
+
 int main() {
     setLogSink(quietLog);
     const fs::path tmp = fs::temp_directory_path() / "dd_test_save_safety";
@@ -618,6 +792,8 @@ int main() {
     testRotationNeverDeletesLastGoodCopy(tmp);
     testTwoCandidatesAmbiguousAndBecomesCertain(tmp);
     testSymlinksToSameFolderCertain(tmp);
+    testBlobsOfOtherMods(tmp);
+    testAutosaveBurst(tmp);
 
     fs::remove_all(tmp);
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "OK", g_ok + g_fail, g_fail);

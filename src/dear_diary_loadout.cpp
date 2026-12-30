@@ -17,6 +17,7 @@
 #endif
 
 #include "dear_diary_loadout.h"
+#include "dear_diary_image.h"
 #include "dear_diary_platform.h"
 #include "dear_diary_rva.h"
 
@@ -190,9 +191,12 @@ bool imageOk() {
     if (g_imageState) return g_imageState > 0;
     g_imageState = -1;
     const uint64_t base = reinterpret_cast<uint64_t>(getGameBase());
-    const uint32_t pe = base ? rd32(base + 0x3C) : 0;
-    if (!base || pe < 0x40 || pe > 0x1000 || getGameVersion() != kGameBuild1021 ||
-        rd32(base + pe + 8) != kGameBuild1021 || rd32(base + pe + 0x18 + 0x38) != kImageSize) {
+    const auto read = [base](uint32_t rva, void* out, uint32_t n) {
+        if (!readable(base + rva, n)) return false;
+        std::memcpy(out, reinterpret_cast<const void*>(base + rva), n);
+        return true;
+    };
+    if (!base || getGameVersion() != kGameBuild1021 || !deardiary_image::supported(deardiary_image::check(read))) {
         ldLog("unsupported game build: loadouts disabled");
         return false;
     }

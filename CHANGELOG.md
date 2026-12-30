@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.8.4 (2026-12-30)
+
+- **Runners that convert the game exe (LMB 0.9, Tequila native)**: "Inactive (unsupported build)" came from a check on
+  the size of the exe. An exe with sections added at the end is now accepted when the original ones are all in place.
+  Any other build is still refused, and *Active Hooks* says which one it found.
+- **Save Vault keeps every part of a save**: with a part added by another mod, titles and dates could be wrong (raw ids
+  in the list) and the copies put back in the slots incomplete.
+- **One autosave per burst**: autosaves less than 30 seconds apart no longer push the older ones out. The extra ones
+  stay in the trash for 72 hours.
+- **Load Game**: new *Manual* tab (menu saves and QuickSaves); 15 saves per page instead of 18; a save without a title
+  shows its slot.
+- **New setting *Save Vault in Save / Load***: off brings back the game's own pages and keeps Mission Replay.
+
 ## v3.8.3 (2026-12-28)
 
 - PengVIn: the mod now starts on PengVIn 0.3.1 and 0.3.2 too. 3.8.2 asked for 0.3.3 by mistake and the launcher said

@@ -48,6 +48,7 @@
 #include "natives.h"
 #include "dear_diary_capture.h"
 #include "dear_diary_checkpoint.h"
+#include "dear_diary_image.h"
 #include "dear_diary_loadout.h"
 #include "dear_diary_phrases.h"
 #include "dear_diary_platform.h"
@@ -161,7 +162,7 @@ void resetBaseline();
 }  // namespace deardiary_lab
 #endif  // DEARDIARY_ENABLE_LAB
 
-#define DEARDIARY_VERSION "3.8.3"  // also in pengvin/mod.toml
+#define DEARDIARY_VERSION "3.8.4"  // also in pengvin/mod.toml
 
 namespace {
 
@@ -308,6 +309,7 @@ std::atomic<bool> g_optLabAutoCapture{false};
 #endif
 std::atomic<int> g_optQuickSaveKey{0};  // 0=F2, 1=F3, 2=F1, 3=Off
 std::atomic<int> g_optLang{0};          // 0=Auto (OS), 1=English, 2=Italiano
+std::atomic<bool> g_optReplaceSaveLoad{true};  // Save Vault pages instead of the game's own Save / Load
 std::atomic<bool> g_optShowAllMissions{false};  // false = spoiler-free (completed + recorded CPs only)
 
 // Mission completion state: native 0x1F246A04BDDA99AE(contentHash, 7) is queried ONLY on the script thread
@@ -796,6 +798,7 @@ FocusSlotFn g_origFocusSlot = nullptr;
 ClearCtrlFn g_origClearCtrl = nullptr;
 
 std::atomic<int> g_hookState{0};  // 0 = unchecked, 1 = armed, -1 = unsupported/failed
+deardiary_image::Info g_hookBuild;  // the refused image, set before g_hookState = -1 (stamp 0: refused for another reason)
 bool g_uiPatched = false;          // all 4 saveload_scene sites patched (the GUI needs every one of them)
 bool g_uiSitePatched[4] = {};      // per site (setMode, focus, close clear, msg clear): restored one by one
 bool g_titlePatched = false;
@@ -1134,16 +1137,19 @@ bool ensureNativeHooks() {
     // P2-10: g_base is published only once build + image size are verified, so every deardiary_cp::*
     // caller (guarded by cpReady()) only ever sees the supported build.
     const uint64_t base = reinterpret_cast<uint64_t>(getGameBase());
-    uint32_t pe = 0, stamp = 0, size = 0;
-    if (!base || !peekVal(base + 0x3C, &pe) || pe < 0x40 || pe > 0x1000 ||
-        !peekVal(base + pe + 8, &stamp) || !peekVal(base + pe + 0x18 + 0x38, &size)) {
-        return false;
-    }
-    if (stamp != kGameBuild1021 || size != kImageSize) {
-        logf("native hooks skipped (build %08X size %08X)", stamp, size);
+    if (!base) return false;
+    deardiary_image::Info img;
+    const deardiary_image::Match match =
+        deardiary_image::check([base](uint32_t rva, void* out, uint32_t n) { return peek(base + rva, out, n); }, &img);
+    if (match == deardiary_image::Match::Unreadable) return false;
+    if (!deardiary_image::supported(match)) {
+        logf("native hooks skipped (build %08X size %08X)", img.stamp, img.size);
+        g_hookBuild = img;
         g_hookState.store(-1, std::memory_order_release);
         return false;
     }
+    if (match == deardiary_image::Match::Extended)
+        logf("game image converted by the runner (size %08X, original sections intact)", img.size);
     g_base = base;
 
     // Launch slot + ScriptThreadStart redirect only: the replay bytecode patch is applied on the script
@@ -2567,6 +2573,10 @@ std::string e2eEnvString(const char* name) {
     return n == 0 || n >= sizeof(buf) ? std::string() : std::string(buf, n);
 }
 
+bool replaceSaveLoadWanted() {
+    return g_optReplaceSaveLoad.load(std::memory_order_acquire) && e2eEnvString("DEARDIARY_NATIVE_SAVELOAD") != "0";
+}
+
 // OnLaunch of the native Replay Missioni pages (worker thread, inside deardiary_replay_ui::tick): arms ANY catalog
 // mission / checkpoint (fields 17..20 = run mode, character, mission default, loadout) and pushes it to the
 // launch interceptor right away. The checkpoint row's own FlowOp exit_to_game closes the pause menu, so the hub
@@ -2648,7 +2658,8 @@ std::vector<deardiary_replay_ui::SaveItem> provideVaultSaves() {
         deardiary_replay_ui::SaveItem s;
         s.id = e.id;
         s.title = !e.customLabel.empty() ? e.customLabel
-                                         : (!e.mission.empty() ? stripAutoPrefix(e.mission) : e.id);
+                  : !e.mission.empty()   ? stripAutoPrefix(e.mission)
+                                         : strFmt("%s %s", shortSlot(e).c_str(), e.ver.c_str());  // no title in the save
         std::string sub;
         if (!e.place.empty()) sub = e.place;
         else if (!e.district.empty()) sub = e.district;
@@ -2988,7 +2999,7 @@ void ensureReplayUi() {
     // E2E / tuning knobs (inert unless set in the game's environment), see e2eEnvSeconds above
     cfg.measurePauseOpen = e2eEnvSeconds("DEARDIARY_E2E_PAUSE_TIMING") != 0;
     cfg.pausePlan = e2eEnvString("DEARDIARY_E2E_PAUSE_PLAN");
-    cfg.replaceSaveLoad = e2eEnvString("DEARDIARY_NATIVE_SAVELOAD") != "0";
+    cfg.replaceSaveLoad = replaceSaveLoadWanted();
     cfg.includeSide = e2eEnvString("DEARDIARY_REPLAY_SIDE") != "0";
     cfg.slimRows = e2eEnvString("DEARDIARY_REPLAY_ROWS") != "full";
     cfg.english = isEnglishUi();
@@ -3634,6 +3645,11 @@ void KEROSENE_CALL onLangChanged(void*, int32_t idx) {
     deardiary_txd::invalidate();
 }
 
+void KEROSENE_CALL onToggleReplaceSaveLoad(void*, int32_t v) {
+    g_optReplaceSaveLoad.store(v != 0, std::memory_order_release);
+    deardiary_replay_ui::setReplaceSaveLoad(replaceSaveLoadWanted());
+}
+
 void KEROSENE_CALL onToggleShowAllMissions(void*, int32_t v) {
     const bool on = v != 0;
     g_optShowAllMissions.store(on, std::memory_order_release);
@@ -3860,8 +3876,11 @@ void KEROSENE_CALL onCaptureBackendInfo(void*, char* out, uint32_t cap) {
 
 void KEROSENE_CALL onHooksInfo(void*, char* out, uint32_t cap) {
 #ifdef DD_RUNTIME
-    if (g_hookState.load(std::memory_order_acquire) != 1) {
-        snprintf(out, cap, g_hookState.load(std::memory_order_acquire) == 0 ? "Starting..." : "Inactive (unsupported build)");
+    const int state = g_hookState.load(std::memory_order_acquire);
+    if (state != 1) {
+        if (state == 0) snprintf(out, cap, "Starting...");
+        else if (g_hookBuild.stamp) snprintf(out, cap, "Inactive (unsupported build %08X, size %08X)", g_hookBuild.stamp, g_hookBuild.size);
+        else snprintf(out, cap, "Inactive (game code not as expected, see the log)");
         return;
     }
     const deardiary_replay_ui::Status rs = deardiary_replay_ui::status();
@@ -4577,6 +4596,11 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
         c, g_mainPage, "Show all missions",
         "Show all missions in Mission Replay, including unfinished ones (spoilers). Off = only completed missions and recorded checkpoints.",
         0, onToggleShowAllMissions, nullptr);
+    KeroItem tReplaceSl = api->add_toggle(
+        c, g_mainPage, "Save Vault in Save / Load",
+        "On = Pause > Game > Save and Load open the Save Vault. Off = the game's own pages; Mission Replay stays. "
+        "Takes effect on next Pause open.",
+        1, onToggleReplaceSaveLoad, nullptr);
 #ifdef DEARDIARY_PENGVIN
     static const char* const kRunCharOpts[] = {"Auto", "Lucia", "Jason"};
     api->add_list(c, g_mainPage, "Replay Character", "", kRunCharOpts, 3, 0, onRunCharChanged, nullptr);
@@ -4589,7 +4613,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
 #endif
     if (hasSaved) {
         for (KeroItem it : {tOverlay, tInteractive, tTitles, tUnpause, tAutoCp, tAutoWarp, tAutoEmpty, tToast, tGamepad,
-                            lQsKey, lKeep, lLang, tShowAll}) {
+                            lQsKey, lKeep, lLang, tShowAll, tReplaceSl}) {
             api->item_set_saved(c, it, 1);
         }
     }
