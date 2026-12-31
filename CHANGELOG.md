@@ -1,5 +1,15 @@
 # Changelog
 
+## v3.8.5 (2026-12-31)
+
+- **Periodic stutter about every two seconds**: in free roam Dear Diary kept searching the script memory for a mission
+  in progress, and asked the system about a region of about 400 MB before every small read. The search now runs only at
+  the start, after a load or when a mission ends, stops after about 30 seconds of play, and is spread over many frames.
+  The stutter does not show up on Linux, so the fix is not confirmed on Windows yet.
+- **A mission in progress is recognised by its checkpoint**, in about 0.2 seconds in the tests.
+- The list of finished missions is refreshed when something can have changed, otherwise once a minute instead of every
+  three seconds.
+
 ## v3.8.4 (2026-12-30)
 
 - **Runners that convert the game exe (LMB 0.9, Tequila native)**: "Inactive (unsupported build)" came from a check on

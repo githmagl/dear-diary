@@ -3918,6 +3918,8 @@ struct Storage::Impl {
             const std::string guideMissionShot = "guide_shots/" + m.hash + ".jpg";
             std::error_code gec;
             const bool hasGuideMissionShot = fs::is_regular_file(diaryDir / guideMissionShot, gec);
+            for (const std::vector<CatCp>* list : {&m.cps, &m.hiddenCps})
+                for (const CatCp& cc : *list) it.knownCheckpoints.push_back(parseHex32(cc.hash));
             for (const CatCp& cc : m.cps) {
                 CatalogCheckpointItem ci;
                 ci.ord = cc.ord;

@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <string>
 
+#include "dear_diary_missionfind.h"
+
 namespace deardiary_cp {
 
 // Character selector of an armed run and of the catalog (ArmedSpec::charChoice / missionDefaultChar).
@@ -125,6 +127,13 @@ void setArmedCheckpoint(const ArmedSpec& spec);
 ArmedSpec getArmedCheckpoint();
 bool consumeJustDisarmedOnInject();
 CpEvent pollOnScriptFiber(uint64_t gameBase, bool inRealGameplay, float px, float py, float pz, float headingRad);
+// Every script fiber tick, next to pollOnScriptFiber: one short slice of the search for a mission already running (a
+// save loaded inside one). Does nothing when no search is on.
+void tickMissionSearch(uint64_t gameBase, bool inRealGameplay);
+// Story and side missions with all their checkpoints (any thread; replaces the previous catalog).
+void setMissionCatalog(deardiary_missionfind::MissionCatalog catalog);
+// A loading screen is up (any thread): the search may run again once the world is back.
+void noteLoadingScreen();
 RuntimeInfo getRuntimeInfo(uint64_t gameBase);
 
 // Direct mission start (no trigger, experimental): streams the mission script in and redirects the

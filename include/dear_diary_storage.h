@@ -209,6 +209,7 @@ struct CatalogMissionItem {
     bool vaultCompleted = false;          // known finished from a save currently in the Vault
     bool replayable = true;               // false: the game has no working Replay id for it, never offered in Replay
     std::vector<CatalogCheckpointItem> checkpoints;  // ordered by ord; playable checkpoints only (no outro/pass/...)
+    std::vector<uint32_t> knownCheckpoints;          // hashes of all of them, the unplayable ones too
 };
 
 struct PageState {

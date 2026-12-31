@@ -24,6 +24,8 @@
 #endif
 
 #include "dear_diary_checkpoint.h"
+#include "dear_diary_gcscan.h"
+#include "dear_diary_missionfind.h"
 #include "dear_diary_loadout.h"
 #include "dear_diary_platform.h"
 #include "dear_diary_rva.h"
@@ -32,6 +34,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -798,7 +801,19 @@ uint64_t g_seenLaunchSeq = 0;
 uint32_t g_activeMission = 0;
 uint32_t g_activeTid = 0;
 uint64_t g_missionGraceUntilMs = 0;
-uint64_t g_lastMidMissionScanMs = 0;
+uint64_t g_lastMidMissionScanMs = 0;  // end of the last pass
+// Search for a mission already running (script fiber only): one pass over the GC heap, a slice per frame.
+struct MissionSearch {
+    bool running = false;
+    std::vector<uint64_t> keys;       // descriptorKey of the threads alive when the pass began
+    deardiary_gcscan::Cursor cursor;
+    uint32_t foundScript = 0, foundTid = 0;  // result, taken by pollOnScriptFiber
+};
+MissionSearch g_missionSearch;
+deardiary_missionfind::SearchWindow g_searchWindow;        // script fiber only: when that search may run
+std::atomic<const char*> g_searchReopen{nullptr};          // reason to open it again, from any thread
+SRWLOCK g_missionCatalogLock = SRWLOCK_INIT;
+deardiary_missionfind::MissionCatalog g_missionCatalog;    // story and side missions
 uint64_t g_restoreNoticeMs = 0;   // launch time of the last restored launch (stale-checkpoint guard)
 
 uint32_t g_staleCpA = 0;
@@ -887,6 +902,56 @@ bool sehCopy(void* dst, const void* src, size_t n) {
         return false;
     }
     return true;
+}
+
+// cpReadable / cpRead for the script threads, the script store and the globals beside them, read many times a second from
+// a few large regions. The ranges are forgotten after a while and after a failed read; a page that went away meanwhile
+// only makes the read fail.
+#ifndef DEARDIARY_PENGVIN
+deardiary_gcscan::KnownRanges& knownRanges() {
+    constexpr uint64_t kKeepMs = 10000;
+    static thread_local deardiary_gcscan::KnownRanges t_known;
+    static thread_local uint64_t t_sinceMs = 0;
+    const uint64_t nowMs = GetTickCount64();
+    if (nowMs - t_sinceMs >= kKeepMs) {
+        t_known.clear();
+        t_sinceMs = nowMs;
+    }
+    return t_known;
+}
+#endif
+
+bool knownReadable(uintptr_t address, size_t size) {
+#ifdef DEARDIARY_PENGVIN
+    return cpReadable(address, size);
+#else
+    if (address < 0x10000 || size == 0 || address + size < address) return false;
+    deardiary_gcscan::KnownRanges& known = knownRanges();
+    if (known.has(address, size)) return true;
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) || region.State != MEM_COMMIT ||
+        (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return false;
+    }
+    const uintptr_t from = reinterpret_cast<uintptr_t>(region.BaseAddress);
+    known.add(from, from + region.RegionSize);
+    return known.has(address, size) || cpReadable(address, size);  // it may end in the next region
+#endif
+}
+
+template <typename T>
+T knownRead(uintptr_t address) {
+#ifdef DEARDIARY_PENGVIN
+    return cpRead<T>(address);
+#else
+    T value{};
+    if (!knownReadable(address, sizeof(value))) return T{};
+    if (!sehCopy(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
+        knownRanges().clear();
+        return T{};
+    }
+    return value;
+#endif
 }
 
 // ---- Code stubs & rel32 call sites ---------------------------------------------------------------
@@ -1415,17 +1480,17 @@ uintptr_t residentProgramCode(uintptr_t base, uint32_t script, uint32_t expected
     const uint32_t index = scriptResourceIndex(base, script);
     if (index == kScriptIndexMask || !scriptProgramLoaded(base, index, script)) return 0;
     const uintptr_t store = base + kScriptStoreRva;
-    const uintptr_t slots = cpRead<uintptr_t>(store + kScriptStoreSlotsOff);
-    const uint32_t stride = cpRead<uint32_t>(store + kScriptStoreStrideOff);
-    const uintptr_t program = cpRead<uintptr_t>(slots + uint64_t(stride) * index);
+    const uintptr_t slots = knownRead<uintptr_t>(store + kScriptStoreSlotsOff);
+    const uint32_t stride = knownRead<uint32_t>(store + kScriptStoreStrideOff);
+    const uintptr_t program = knownRead<uintptr_t>(slots + uint64_t(stride) * index);
     if (!program) return 0;
-    const uintptr_t code = cpRead<uintptr_t>(program + kScriptProgramCodeOff);
-    const uint32_t size = cpRead<uint32_t>(program + kScriptProgramCodeSizeOff);
-    return (code && size == expectedSize && cpReadable(code, size)) ? code : 0;
+    const uintptr_t code = knownRead<uintptr_t>(program + kScriptProgramCodeOff);
+    const uint32_t size = knownRead<uint32_t>(program + kScriptProgramCodeSizeOff);
+    return (code && size == expectedSize && knownReadable(code, size)) ? code : 0;
 }
 
 bool bytesEqual(uintptr_t at, const uint8_t* bytes, size_t n) {
-    if (!cpReadable(at, n)) return false;
+    if (!knownReadable(at, n)) return false;
     bool same = false;
     DD_TRY {
         same = std::memcmp(reinterpret_cast<const void*>(at), bytes, n) == 0;
@@ -1949,6 +2014,7 @@ bool injectEnvelope(uintptr_t base, LaunchArgs* args, uintptr_t wrapper, uintptr
 uint32_t DD_GAMEABI hookedLaunchByHash(uint32_t scriptHash, LaunchArgs* args) {
     const uintptr_t base = g_cpBase;
     if (scriptHash == kMainScriptHash) {
+        g_searchReopen.store("load", std::memory_order_release);
         openReplayLaunchGate("main relaunch (slot)");
         // With the ScriptThreadStart redirect in place mainLaunchThunk patches right before the main thread is
         // created; the slot only covers a missing redirect.
@@ -2155,9 +2221,9 @@ uint32_t DD_GAMEABI hookedLaunchByHash(uint32_t scriptHash, LaunchArgs* args) {
 // ---- Script threads -------------------------------------------------------------------------
 
 bool threadTable(uintptr_t base, uintptr_t& threads, uint16_t& count) {
-    threads = cpRead<uintptr_t>(base + kThreadTableRva);
-    count = cpRead<uint16_t>(base + kThreadCountRva);
-    return count != 0 && count <= kMaxScriptThreads && cpReadable(threads, sizeof(uintptr_t) * count);
+    threads = knownRead<uintptr_t>(base + kThreadTableRva);
+    count = knownRead<uint16_t>(base + kThreadCountRva);
+    return threads != 0 && count != 0 && count <= kMaxScriptThreads;  // each entry is checked when read
 }
 
 bool threadAlive(uint8_t state) { return state < 4 || state > 7; }
@@ -2167,8 +2233,8 @@ uint32_t threadScriptHash(uintptr_t base, uint32_t tid) {
     uint16_t count = 0;
     if (!base || !tid || !threadTable(base, threads, count)) return 0;
     for (uint16_t i = 0; i < count; ++i) {
-        const uintptr_t t = cpRead<uintptr_t>(threads + sizeof(uintptr_t) * i);
-        if (t && cpRead<uint32_t>(t + kThreadIdOff) == tid) return cpRead<uint32_t>(t + kThreadScriptHashOff);
+        const uintptr_t t = knownRead<uintptr_t>(threads + sizeof(uintptr_t) * i);
+        if (t && knownRead<uint32_t>(t + kThreadIdOff) == tid) return knownRead<uint32_t>(t + kThreadScriptHashOff);
     }
     return 0;
 }
@@ -2274,6 +2340,7 @@ uint32_t DD_GAMEABI mainLaunchThunk(uint32_t scriptHash, LaunchArgs* args) {
     const uintptr_t base = g_mainLaunchBase;
     if (scriptHash == kMainScriptHash) {
         g_replayActivity.store(0);
+        g_searchReopen.store("load", std::memory_order_release);
         openReplayLaunchGate("main relaunch");
         // Runs on the thread that creates the main thread, before its init: no script thread of the main is
         // executing the patched bytecode yet.
@@ -2366,13 +2433,37 @@ uint32_t findActiveThreadId(uintptr_t base, uint32_t scriptHash) {
     uint16_t count = 0;
     if (!threadTable(base, threads, count)) return 0;
     for (uint16_t i = 0; i < count; ++i) {
-        const uintptr_t t = cpRead<uintptr_t>(threads + sizeof(uintptr_t) * i);
-        if (!t || cpRead<uint32_t>(t + kThreadScriptHashOff) != scriptHash) continue;
-        if (!threadAlive(cpRead<uint8_t>(t + kThreadStateOff))) continue;
-        const uint32_t id = cpRead<uint32_t>(t + kThreadIdOff);
+        const uintptr_t t = knownRead<uintptr_t>(threads + sizeof(uintptr_t) * i);
+        if (!t || knownRead<uint32_t>(t + kThreadScriptHashOff) != scriptHash) continue;
+        if (!threadAlive(knownRead<uint8_t>(t + kThreadStateOff))) continue;
+        const uint32_t id = knownRead<uint32_t>(t + kThreadIdOff);
         if (id != 0) return id;
     }
     return 0;
+}
+
+// Launches go through hookedLaunchByHash (false: not installed, or another mod took the slot).
+bool launchHookInPlace(uintptr_t base) {
+    return g_cpHookInstalled.load(std::memory_order_acquire) &&
+           knownRead<uintptr_t>(base + kLaunchByHashPtrRva) == reinterpret_cast<uintptr_t>(&hookedLaunchByHash);
+}
+
+// The live mission of the catalog that owns the checkpoint in the active slot (include/dear_diary_missionfind.h).
+deardiary_missionfind::Thread findMissionOfCheckpoint(uintptr_t base, uint32_t checkpoint) {
+    uintptr_t threads = 0;
+    uint16_t count = 0;
+    if (!checkpoint || !threadTable(base, threads, count)) return {};
+    static deardiary_missionfind::Thread s_alive[kMaxScriptThreads];  // script fiber only
+    size_t n = 0;
+    for (uint16_t i = 0; i < count; ++i) {
+        const uintptr_t t = knownRead<uintptr_t>(threads + sizeof(uintptr_t) * i);
+        if (!t || !threadAlive(knownRead<uint8_t>(t + kThreadStateOff))) continue;
+        s_alive[n++] = {knownRead<uint32_t>(t + kThreadIdOff), knownRead<uint32_t>(t + kThreadScriptHashOff)};
+    }
+    AcquireSRWLockShared(&g_missionCatalogLock);
+    const deardiary_missionfind::Thread hit = g_missionCatalog.find(s_alive, n, checkpoint);
+    ReleaseSRWLockShared(&g_missionCatalogLock);
+    return hit;
 }
 
 // ---- GC heap descriptor scan ------------------------------------------------------------------
@@ -2394,9 +2485,9 @@ inline bool plausibleTypeDesc(uintptr_t base, uintptr_t typeDesc) {
 uintptr_t g_descTypeDesc = 0;  // script fiber only
 
 bool gcHeapBounds(uintptr_t base, uintptr_t& start, uintptr_t& end) {
-    start = cpRead<uintptr_t>(base + kGcHeapBaseRva);
-    const uint64_t pages = cpRead<uint64_t>(base + kGcHeapPagesRva);
-    const uint64_t extra = cpRead<uint64_t>(base + kGcHeapExtraRva);
+    start = knownRead<uintptr_t>(base + kGcHeapBaseRva);
+    const uint64_t pages = knownRead<uint64_t>(base + kGcHeapPagesRva);
+    const uint64_t extra = knownRead<uint64_t>(base + kGcHeapExtraRva);
     if (!start || !pages) return false;
     end = start + (pages << 16) + extra;
     return end > start && (end - start) <= kGcHeapMaxSize;
@@ -2407,10 +2498,12 @@ bool gcHeapBounds(uintptr_t base, uintptr_t& start, uintptr_t& end) {
 size_t scanRangeForDescriptors(uintptr_t base, uintptr_t p0, uintptr_t p1, const uint64_t* keys, size_t nKeys,
                                uintptr_t requiredType, uintptr_t* hits, size_t* hitKey, size_t maxHits) {
     size_t n = 0;
+    uint32_t maxTid = 0;  // nearly every slot of the heap is ruled out by this alone
+    for (size_t k = 0; k < nKeys; ++k) maxTid = std::max(maxTid, uint32_t(keys[k]));
     DD_TRY {
         for (uintptr_t p = (p0 + 7) & ~uintptr_t(7); p + 0x30 <= p1 && n < maxHits; p += 8) {
             const uint64_t v = *reinterpret_cast<const uint64_t*>(p + 0x08);
-            if (uint32_t(v) == 0) continue;
+            if (uint32_t(v) == 0 || uint32_t(v) > maxTid) continue;
             for (size_t k = 0; k < nKeys; ++k) {
                 if (v != keys[k]) continue;
                 const uintptr_t type = *reinterpret_cast<const uintptr_t*>(p);
@@ -2510,33 +2603,73 @@ DescSync syncDescriptorAt(uintptr_t p, uint32_t targetCp, uint32_t launchCp) {
     return r;
 }
 
-bool findRunningMissionViaGcDescriptor(uintptr_t base, uint32_t& outScript, uint32_t& outTid) {
-    outScript = 0;
-    outTid = 0;
+// Starts a pass that looks for the descriptor of any mission thread alive now.
+bool beginMissionSearch(uintptr_t base) {
+    MissionSearch& ms = g_missionSearch;
+    ms.running = false;
+    ms.keys.clear();
     uintptr_t threads = 0;
     uint16_t count = 0;
     if (!threadTable(base, threads, count)) return false;
-
-    std::vector<uint64_t> keys;
     for (uint16_t i = 0; i < count; ++i) {
-        const uintptr_t t = cpRead<uintptr_t>(threads + sizeof(uintptr_t) * i);
-        if (!t || !threadAlive(cpRead<uint8_t>(t + kThreadStateOff))) continue;
-        const uint32_t tid = cpRead<uint32_t>(t + kThreadIdOff);
-        const uint32_t hash = cpRead<uint32_t>(t + kThreadScriptHashOff);
+        const uintptr_t t = knownRead<uintptr_t>(threads + sizeof(uintptr_t) * i);
+        if (!t || !threadAlive(knownRead<uint8_t>(t + kThreadStateOff))) continue;
+        const uint32_t tid = knownRead<uint32_t>(t + kThreadIdOff);
+        const uint32_t hash = knownRead<uint32_t>(t + kThreadScriptHashOff);
         if (tid != 0 && tid <= 100000 && hash != 0 && !isFreeroamSystemScript(hash)) {
-            keys.push_back(descriptorKey(tid, hash));
+            ms.keys.push_back(descriptorKey(tid, hash));
         }
     }
-    if (keys.empty()) return false;
-
-    uintptr_t hit = 0;
-    size_t hitKey = 0;
-    if (scanGcHeapForDescriptors(base, keys.data(), keys.size(), false, g_descTypeDesc, &hit, &hitKey, 1) == 0) {
-        return false;
-    }
-    outTid = uint32_t(keys[hitKey] & 0xFFFFFFFFull);
-    outScript = uint32_t(keys[hitKey] >> 32);
+    uintptr_t heapStart = 0, heapEnd = 0;
+    if (ms.keys.empty()) g_searchWindow.passDone();  // no thread that could be a mission
+    if (ms.keys.empty() || !gcHeapBounds(base, heapStart, heapEnd)) return false;
+    ms.cursor.begin(heapStart, heapEnd);
+    ms.running = true;
     return true;
+}
+
+// One slice of the pass. The hit is only noted: pollOnScriptFiber adopts it.
+void stepMissionSearch(uintptr_t base, uint64_t nowMs) {
+    MissionSearch& ms = g_missionSearch;
+    uintptr_t heapStart = 0, heapEnd = 0;
+    if (!gcHeapBounds(base, heapStart, heapEnd) || heapStart != ms.cursor.start) {
+        ms.running = false;  // the heap moved: a new pass later
+        g_lastMidMissionScanMs = nowMs;
+        return;
+    }
+    ms.cursor.end = heapEnd;
+    const auto query = [](uintptr_t at, deardiary_gcscan::Region& r) {
+        constexpr DWORD kReadMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(at), &mi, sizeof(mi))) return false;
+        r.end = reinterpret_cast<uintptr_t>(mi.BaseAddress) + mi.RegionSize;
+        r.usable = mi.State == MEM_COMMIT && (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 &&
+                   (mi.Protect & kReadMask) != 0;
+        return true;
+    };
+    const auto scan = [&](uintptr_t p0, uintptr_t p1) {
+        uintptr_t hit = 0;
+        size_t key = 0;
+        if (scanRangeForDescriptors(base, p0, p1, ms.keys.data(), ms.keys.size(), g_descTypeDesc, &hit, &key, 1) == 0 ||
+            !cpReadable(cpRead<uintptr_t>(hit), 0x10)) {
+            return false;
+        }
+        ms.foundTid = uint32_t(ms.keys[key] & 0xFFFFFFFFull);
+        ms.foundScript = uint32_t(ms.keys[key] >> 32);
+        return true;
+    };
+    const auto nowUs = [] {
+        return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    const deardiary_gcscan::Step r =
+        deardiary_gcscan::step(ms.cursor, deardiary_gcscan::kStepBudgetUs, query, scan, nowUs);
+    if (r != deardiary_gcscan::Step::More) {
+        if (r == deardiary_gcscan::Step::Done) g_searchWindow.passDone();
+        ms.running = false;
+        g_lastMidMissionScanMs = nowMs;
+    }
 }
 
 // Writes the restored checkpoint into the MissionController descriptor of (tid, scriptHash).
@@ -2600,8 +2733,7 @@ bool syncMissionControllerDescriptor(uintptr_t base, uint32_t tid, uint32_t scri
 std::string extractCleanScene(uintptr_t addr, size_t maxBytes) {
     uint8_t buf[160] = {};
     const size_t n = std::min(maxBytes, sizeof(buf));
-    if (!cpReadable(addr, n)) return "";
-    std::memcpy(buf, reinterpret_cast<const void*>(addr), n);
+    if (!knownReadable(addr, n) || !sehCopy(buf, reinterpret_cast<const void*>(addr), n)) return "";
 
     std::string best;
     size_t i = 0;
@@ -2784,28 +2916,28 @@ bool codeMatches(uintptr_t address, const uint8_t (&bytes)[N]) {
 
 uint32_t scriptResourceIndex(uintptr_t base, uint32_t script) {
     const uintptr_t store = base + kScriptStoreRva;
-    const uint32_t buckets = cpRead<uint32_t>(store + kScriptStoreMapCountOff);
-    const uintptr_t bucketTable = cpRead<uintptr_t>(store + kScriptStoreMapBucketsOff);
-    const uintptr_t rows = cpRead<uintptr_t>(store + kScriptStoreMapRowsOff);
+    const uint32_t buckets = knownRead<uint32_t>(store + kScriptStoreMapCountOff);
+    const uintptr_t bucketTable = knownRead<uintptr_t>(store + kScriptStoreMapBucketsOff);
+    const uintptr_t rows = knownRead<uintptr_t>(store + kScriptStoreMapRowsOff);
     if (!buckets || !bucketTable || !rows) return kScriptIndexMask;
-    uint32_t row = cpRead<uint32_t>(bucketTable + 4ull * (script % buckets));
+    uint32_t row = knownRead<uint32_t>(bucketTable + 4ull * (script % buckets));
     for (uint32_t i = 0; row != UINT32_MAX && i < buckets; ++i) {
         const uintptr_t r = rows + 12ull * row;
-        if (!cpReadable(r, 12)) break;
-        if (cpRead<uint32_t>(r) == script) return cpRead<uint32_t>(r + 4) & kScriptIndexMask;
-        row = cpRead<uint32_t>(r + 8);
+        if (!knownReadable(r, 12)) break;
+        if (knownRead<uint32_t>(r) == script) return knownRead<uint32_t>(r + 4) & kScriptIndexMask;
+        row = knownRead<uint32_t>(r + 8);
     }
     return kScriptIndexMask;
 }
 
 bool scriptProgramLoaded(uintptr_t base, uint32_t index, uint32_t script) {
     const uintptr_t store = base + kScriptStoreRva;
-    const uintptr_t bitmap = cpRead<uintptr_t>(store + kScriptStoreBitmapOff);
-    if (!bitmap || !(cpRead<uint8_t>(bitmap + index / 8) & (1u << (index % 8)))) return false;
-    const uintptr_t slots = cpRead<uintptr_t>(store + kScriptStoreSlotsOff);
-    const uint32_t stride = cpRead<uint32_t>(store + kScriptStoreStrideOff);
-    const uintptr_t program = cpRead<uintptr_t>(slots + uint64_t(stride) * index);
-    return program && cpRead<uint32_t>(program + kScriptProgramHashOff) == script;
+    const uintptr_t bitmap = knownRead<uintptr_t>(store + kScriptStoreBitmapOff);
+    if (!bitmap || !(knownRead<uint8_t>(bitmap + index / 8) & (1u << (index % 8)))) return false;
+    const uintptr_t slots = knownRead<uintptr_t>(store + kScriptStoreSlotsOff);
+    const uint32_t stride = knownRead<uint32_t>(store + kScriptStoreStrideOff);
+    const uintptr_t program = knownRead<uintptr_t>(slots + uint64_t(stride) * index);
+    return program && knownRead<uint32_t>(program + kScriptProgramHashOff) == script;
 }
 
 bool assignScriptRef(uintptr_t base, uint32_t& ref, uint32_t resource, uint16_t flags) {
@@ -2870,6 +3002,7 @@ bool installLaunchHookLocked(uintptr_t base) {
     const uintptr_t current = cpRead<uintptr_t>(slotAddr);
     if (current == reinterpret_cast<uintptr_t>(&hookedLaunchByHash)) {
         g_cpHookInstalled.store(true, std::memory_order_release);
+        g_searchReopen.store("launch hook installed", std::memory_order_release);
         return true;
     }
     // Before CTheScripts::Init runs (~30s into boot) the slot holds the pre-init stub.
@@ -2898,6 +3031,7 @@ bool installLaunchHookLocked(uintptr_t base) {
         return false;
     }
     g_cpHookInstalled.store(true, std::memory_order_release);
+    g_searchReopen.store("launch hook installed", std::memory_order_release);
     // Re-install after an uninstall of this same instance: the bytecode still calls into it.
     if (hasIrreversibleBytecodePatch()) pinSelfModule("launch hook re-installed over a live bytecode patch");
     cpLog("checkpoint launch interceptor armed at RVA %08X (splicer self-tests ok; native replay patch is applied "
@@ -3050,8 +3184,9 @@ void maintainMainStartChar(uintptr_t base, uint64_t nowMs) {
     static uint64_t s_nextSweepMs = 0;
     AcquireSRWLockExclusive(&g_replayPatchLock);
     // Leftovers of an instance that went away mid-request (hot reload without uninstall): with nothing of
-    // ours in flight, a Story Resume flag or a forced starting character in RAM is put back to vanilla.
-    if (nowMs >= s_nextSweepMs) {
+    // ours in flight, a Story Resume flag or a forced starting character in RAM is put back to vanilla. Only at the
+    // start and after a load.
+    if (nowMs >= s_nextSweepMs && g_searchWindow.isOpen()) {
         s_nextSweepMs = nowMs + 30000;
         const uintptr_t shared = g_builderStoryCode ? 0 : residentProgramCode(base, kSharedScriptHash, kSharedCodeSize);
         const std::vector<uint8_t> push0 = builderFlagBytes(true);
@@ -3110,6 +3245,23 @@ void onRestoredCheckpointConfirmed(const CpEvent& ev) {
 }
 
 }  // namespace
+
+void setMissionCatalog(deardiary_missionfind::MissionCatalog catalog) {
+    AcquireSRWLockExclusive(&g_missionCatalogLock);
+    g_missionCatalog = std::move(catalog);
+    ReleaseSRWLockExclusive(&g_missionCatalogLock);
+}
+
+void noteLoadingScreen() { g_searchReopen.store("load", std::memory_order_release); }
+
+void tickMissionSearch(uint64_t gameBase, bool inRealGameplay) {
+    if (!gameBase || !g_missionSearch.running) return;
+    if (g_activeMission != 0 || !inRealGameplay) {
+        g_missionSearch.running = false;
+        return;
+    }
+    stepMissionSearch(static_cast<uintptr_t>(gameBase), GetTickCount64());
+}
 
 CpEvent pollOnScriptFiber(uint64_t gameBase, bool inRealGameplay, float px, float py, float pz, float headingRad) {
     CpEvent ev{};
@@ -3225,21 +3377,46 @@ CpEvent pollOnScriptFiber(uint64_t gameBase, bool inRealGameplay, float px, floa
         }
     }
 
-    // 3. Mid-mission reload fallback: recover active mission via MissionController GC descriptor
-    if (g_activeMission == 0 && inRealGameplay && (nowMs - g_lastMidMissionScanMs >= 2000)) {
-        g_lastMidMissionScanMs = nowMs;
-        uint32_t foundScript = 0, foundTid = 0;
-        if (findRunningMissionViaGcDescriptor(base, foundScript, foundTid)) {
+    // 3. A mission whose launch was not seen: the live script that owns the checkpoint in the active slot, seen by two
+    // polls in a row. Missions and checkpoints missing from the catalog are looked for through their MissionController
+    // GC descriptor, only while the search window is open (tickMissionSearch does the pass, a slice per frame).
+    const uint32_t cpA = knownRead<uint32_t>(base + kActiveCpSlotARva);
+    const uint32_t tickA = knownRead<uint32_t>(base + kActiveCpSlotARva + kActiveCpSlotATickOff);
+    const uint32_t cpG = knownRead<uint32_t>(base + kCheckpointGlobalRva);
+    const char* reopen = g_searchReopen.exchange(nullptr, std::memory_order_acq_rel);
+    if (!reopen && !launchHookInPlace(base)) reopen = "launch hook not in place";
+    if (reopen && g_searchWindow.open()) cpLog("mission search on (%s)", reopen);
+    static deardiary_missionfind::Thread s_seen{};
+    deardiary_missionfind::Thread owner{};
+    if (g_activeMission == 0 && inRealGameplay) owner = findMissionOfCheckpoint(base, cpA);
+    const bool ownerSure = owner.tid != 0 && owner.tid == s_seen.tid && owner.script == s_seen.script;
+    s_seen = owner;
+    const uint32_t foundScript = g_missionSearch.foundScript, foundTid = g_missionSearch.foundTid;
+    g_missionSearch.foundScript = g_missionSearch.foundTid = 0;
+    if (g_activeMission == 0 && g_searchWindow.tick(nowMs, inRealGameplay)) {
+        cpLog("mission search off: %d passes, %llu s of play", g_searchWindow.passes(),
+              (unsigned long long)(g_searchWindow.realMs() / 1000));
+    }
+    if (g_activeMission == 0 && inRealGameplay) {
+        const bool byDescriptor = foundScript != 0 && findActiveThreadId(base, foundScript) == foundTid;
+        if (ownerSure || byDescriptor) {
+            const deardiary_missionfind::Thread m =
+                ownerSure ? owner : deardiary_missionfind::Thread{foundTid, foundScript};
+            g_searchWindow.close();
             AcquireSRWLockExclusive(&g_cpLock);
-            g_activeMission = foundScript;
-            g_activeTid = foundTid;
+            g_activeMission = m.script;
+            g_activeTid = m.tid;
             g_cpOrd = 0;
             ReleaseSRWLockExclusive(&g_cpLock);
             g_missionGraceUntilMs = nowMs + 4000;
             g_lastEmittedCp = 0;
             g_candCp = 0;
             g_triggerDeferred = false;
-            cpLog("recovered in-progress mission %08X (tid=%u) via GC descriptor", foundScript, foundTid);
+            cpLog("recovered in-progress mission %08X (tid=%u) via %s", m.script, m.tid,
+                  ownerSure ? "its checkpoint" : "GC descriptor");
+        } else if (g_searchWindow.isOpen() && !g_missionSearch.running && nowMs - g_lastMidMissionScanMs >= 2000 &&
+                   !beginMissionSearch(base)) {
+            g_lastMidMissionScanMs = nowMs;
         }
     }
 
@@ -3254,6 +3431,7 @@ CpEvent pollOnScriptFiber(uint64_t gameBase, bool inRealGameplay, float px, floa
         g_missionGraceUntilMs = nowMs + 4000;
     } else if (g_activeMission != 0 && nowMs > g_missionGraceUntilMs) {
         cpLog("mission %08X ended", g_activeMission);
+        g_searchWindow.open();  // the launch of a second mission is ignored while the first one is alive
         if (g_replaySeenTid.load()) g_replayActivity.store(0);
         g_lastEmittedCp = 0;
         g_candCp = 0;
@@ -3291,10 +3469,6 @@ CpEvent pollOnScriptFiber(uint64_t gameBase, bool inRealGameplay, float px, floa
                   s.tickMs < nowMs ? " (pre-gap sample confirmed)" : "");
         }
     }
-
-    const uint32_t cpA = cpRead<uint32_t>(base + kActiveCpSlotARva);
-    const uint32_t tickA = cpRead<uint32_t>(base + kActiveCpSlotARva + kActiveCpSlotATickOff);
-    const uint32_t cpG = cpRead<uint32_t>(base + kCheckpointGlobalRva);
 
     if (g_activeMission == 0) {
         // Freeroam: track stale post-mission checkpoint globals & pre-trigger coordinates

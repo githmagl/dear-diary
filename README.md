@@ -121,6 +121,7 @@ bash tools/tests/run_native_replay.sh
 bash tools/tests/run_catalog_playable.sh
 bash tools/tests/run_save_safety.sh
 bash tools/tests/run_game_image.sh
+bash tools/tests/run_gc_scan.sh
 ```
 
 ---

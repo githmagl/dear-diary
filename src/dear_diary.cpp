@@ -162,7 +162,7 @@ void resetBaseline();
 }  // namespace deardiary_lab
 #endif  // DEARDIARY_ENABLE_LAB
 
-#define DEARDIARY_VERSION "3.8.4"  // also in pengvin/mod.toml
+#define DEARDIARY_VERSION "3.8.5"  // also in pengvin/mod.toml
 
 namespace {
 
@@ -343,8 +343,10 @@ void rebuildAllowedActiveTitlesLocked() {
 void refreshCompletionQueries(const std::vector<deardiary_storage::CatalogMissionItem>& cat) {
     std::vector<CompletionQuery> qs;
     qs.reserve(cat.size());
+    deardiary_missionfind::MissionCatalog missions;
     for (const auto& m : cat) {
         if (!m.scriptHash) continue;
+        if (m.category == "story" || m.category == "side") missions.add(m.scriptHash, m.knownCheckpoints);
         CompletionQuery q;
         q.scriptHash = m.scriptHash;
         q.contentIds = m.completionIds;
@@ -353,6 +355,9 @@ void refreshCompletionQueries(const std::vector<deardiary_storage::CatalogMissio
         q.vaultCompleted = m.vaultCompleted;
         qs.push_back(std::move(q));
     }
+#ifdef DD_RUNTIME
+    deardiary_cp::setMissionCatalog(std::move(missions));
+#endif
     AcquireSRWLockExclusive(&g_completionLock);
     g_completionQueries = std::move(qs);
     ++g_completionQueryGen;
@@ -3938,6 +3943,7 @@ void tickCheckpointRuntime(double dt) {
 
     const bool loadingScreen = DLC::GET_IS_LOADING_SCREEN_ACTIVE() != FALSE;
     g_fiberSawLoadingScreen.store(loadingScreen, std::memory_order_release);
+    if (loadingScreen) deardiary_cp::noteLoadingScreen();
     const bool realCam = !loadingScreen &&
                          CAM::IS_GAMEPLAY_CAM_RENDERING() != FALSE &&
                          CAM::IS_INTERPOLATING_FROM_SCRIPT_CAMS() == FALSE &&
@@ -3974,6 +3980,8 @@ void tickCheckpointRuntime(double dt) {
         g_autoWarpDoneForArmed = false;
     }
 
+    deardiary_cp::tickMissionSearch(g_base, realCam);
+
     // 2. Poll RAGE 9 mission & checkpoint state at 5 Hz on the script fiber
     if (g_nowSec - g_lastCpFiberPollSec >= 0.20) {
         g_lastCpFiberPollSec = g_nowSec;
@@ -3998,6 +4006,8 @@ void tickCheckpointRuntime(double dt) {
             static uint64_t s_compLastGen = 0;
             static uint32_t s_compPrevActiveMission = 0;
             static double s_compLastPollSec = -10.0;
+            static double s_compSettleUntilSec = 0.0;  // the flag of a mission can be set a little after its end
+            constexpr double kCompSettleSec = 30.0, kCompSettlePollSec = 3.0, kCompIdlePollSec = 60.0;
             static bool s_compLoggedUnavailable = false;
             const uint32_t curActiveMission = deardiary_cp::getRuntimeInfo(g_base).activeMissionScript;
             if (!realCam) {
@@ -4010,7 +4020,9 @@ void tickCheckpointRuntime(double dt) {
                 qGen = g_completionQueryGen;
                 hasQueries = !g_completionQueries.empty();
                 ReleaseSRWLockShared(&g_completionLock);
-                const bool due = s_compNeedRefresh || qGen != s_compLastGen || (g_nowSec - s_compLastPollSec >= 3.0);
+                if (s_compNeedRefresh || qGen != s_compLastGen) s_compSettleUntilSec = g_nowSec + kCompSettleSec;
+                const double every = g_nowSec < s_compSettleUntilSec ? kCompSettlePollSec : kCompIdlePollSec;
+                const bool due = s_compNeedRefresh || qGen != s_compLastGen || g_nowSec - s_compLastPollSec >= every;
                 if (hasQueries && due) {
                     s_compNeedRefresh = false;
                     s_compLastGen = qGen;
