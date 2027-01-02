@@ -1,5 +1,20 @@
 # Changelog
 
+## v3.8.6 (2027-01-02)
+
+- **Save Game and the QuickSave key did not save**: outside missions they asked the game for a save that was never
+  written, and only the next autosave followed. They now start the game's own save, also with Autosave off in the
+  game's settings, and *Game saved* appears only once the game has written it. If the game refuses or fails, it says so.
+- **A slot made anew is copied again**: if a slot's folder is recreated and its versions restart from 1, the Vault no
+  longer waits for them to pass the last number it had seen.
+- **Saves without a picture**: a dark or close-up scene was taken for the blurred pause menu and its last frame thrown
+  away. With no sharper one, a frame from before the pause is now kept, unless it is black.
+- **New setting *Copy Autosaves While Playing***: off means no copies or screenshots of autosaves while you play. Only
+  the latest one is kept, copied when you pause, reach a mission checkpoint or load. The game still autosaves.
+- **Less work at each autosave**: the copy and the screenshot wait two seconds, so they no longer land on the game's own
+  save, and files that did not change are not written again. The short stall of an autosave no longer counts as
+  leaving the world.
+
 ## v3.8.5 (2026-12-31)
 
 - **Periodic stutter about every two seconds**: in free roam Dear Diary kept searching the script memory for a mission

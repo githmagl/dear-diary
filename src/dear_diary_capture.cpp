@@ -1710,6 +1710,55 @@ void invalidateLiveFrame() {
     g_live.hasLive = false;
 }
 
+namespace {
+// Picks the live frame among the snapshots offered, best candidate first: the first sharp one, else the first soft one
+// that is certainly from before the pause (a dark or close-up scene). The log tells when it had to settle for that.
+struct LivePick {
+    Frame soft;
+    uint64_t softAtMs = 0;
+    float softX = 0.f, softY = 0.f;
+    std::string seen;
+    size_t offered = 0;
+
+    static void store(Frame& hd, uint64_t atMs, float x, float y) {
+        const uint64_t age = realMs() - atMs, c = clockMs();
+        Guard g(g_cacheLock);
+        g_live.live.w = hd.w;
+        g_live.live.h = hd.h;
+        g_live.live.bgra.swap(hd.bgra);
+        g_live.hasLive = true;
+        g_live.liveAt = c > age ? c - age : 0;
+        g_live.lpx = x;
+        g_live.lpy = y;
+    }
+    bool offer(Frame& hd, uint64_t atMs, bool beforePause, float x, float y) {
+        const Quality q = frameQuality(hd);
+        ++offered;
+        if (q.ok) {
+            store(hd, atMs, x, y);
+            return true;
+        }
+        char t[96];
+        std::snprintf(t, sizeof(t), "%sedge %.1f mean %.1f%s%s", seen.empty() ? "" : ", ", q.edge, q.mean,
+                      q.uniform ? " blank" : "", beforePause ? "" : " late");
+        seen += t;
+        if (soft.empty() && usableLiveFrame(q, beforePause)) {
+            soft = std::move(hd);
+            softAtMs = atMs;
+            softX = x;
+            softY = y;
+        }
+        return false;
+    }
+    bool settle() {
+        logFmt("pre-pause picture: no sharp frame (%zu seen: %s), %s", offered, seen.c_str(), soft.empty() ? "none kept" : "soft one kept");
+        if (soft.empty()) return false;
+        store(soft, softAtMs, softX, softY);
+        return true;
+    }
+};
+}  // namespace
+
 #ifdef _WIN32
 namespace {
 // Pre-pause frame from the GPU snapshots (g_captureLock held). The in-world flag lags the real pause by up to
@@ -1728,23 +1777,14 @@ bool liveFromSnapshots(float fallbackX, float fallbackY, uint64_t worldSince, ui
     std::sort(safe.begin(), safe.end(), [](const dx::SnapInfo& a, const dx::SnapInfo& b) { return a.atMs > b.atMs; });
     std::sort(late.begin(), late.end(), [](const dx::SnapInfo& a, const dx::SnapInfo& b) { return a.atMs < b.atMs; });
     safe.insert(safe.end(), late.begin(), late.end());
+    LivePick pick;
     for (const dx::SnapInfo& s : safe) {
         if (g_shutdown.load()) return false;
         Frame raw, hd;
         if (!dx::readbackSlot(s.slot, s.gen, raw) || !toHd(raw, hd)) continue;
-        if (!frameQuality(hd).ok) continue;
-        const uint64_t age = realMs() - s.atMs, c = clockMs();
-        Guard g(g_cacheLock);
-        g_live.live.w = hd.w;
-        g_live.live.h = hd.h;
-        g_live.live.bgra.swap(hd.bgra);
-        g_live.hasLive = true;
-        g_live.liveAt = c > age ? c - age : 0;
-        g_live.lpx = s.hasPos ? s.px : fallbackX;
-        g_live.lpy = s.hasPos ? s.py : fallbackY;
-        return true;
+        if (pick.offer(hd, s.atMs, s.atMs <= cutoff, s.hasPos ? s.px : fallbackX, s.hasPos ? s.py : fallbackY)) return true;
     }
-    return false;
+    return pick.settle();
 }
 }  // namespace
 #endif
@@ -1762,27 +1802,19 @@ void liveFromHostSnapshots(float fallbackX, float fallbackY, uint64_t worldSince
         if (safeA != safeB) return safeA;
         return safeA ? a.atMs > b.atMs : a.atMs < b.atMs;
     });
+    LivePick pick;
     for (ddp::RawFrame& s : frames) {
         if (g_shutdown.load()) return;
-        const uint64_t age = realMs() - s.atMs;
-        if (s.atMs < worldSince || age > kLiveMaxAgeMs) continue;
+        if (s.atMs < worldSince || realMs() - s.atMs > kLiveMaxAgeMs) continue;
         Frame raw, hd;
         raw.w = s.w;
         raw.h = s.h;
         raw.bgra = std::move(s.bgra);
-        if (!toHd(raw, hd) || !frameQuality(hd).ok) continue;
-        const uint64_t c = clockMs();
+        if (!toHd(raw, hd)) continue;
         const bool hasPos = std::isfinite(s.px) && std::isfinite(s.py);
-        Guard g(g_cacheLock);
-        g_live.live.w = hd.w;
-        g_live.live.h = hd.h;
-        g_live.live.bgra.swap(hd.bgra);
-        g_live.hasLive = true;
-        g_live.liveAt = c > age ? c - age : 0;
-        g_live.lpx = hasPos ? s.px : fallbackX;
-        g_live.lpy = hasPos ? s.py : fallbackY;
-        return;
+        if (pick.offer(hd, s.atMs, s.atMs <= cutoff, hasPos ? s.px : fallbackX, hasPos ? s.py : fallbackY)) return;
     }
+    pick.settle();
 }
 }  // namespace
 #endif
@@ -1901,13 +1933,14 @@ static constexpr wchar_t kPathSep = L'\\';
 #endif
 
 std::string saveShotForEntry(const std::wstring& shotsDir, const std::string& entryId, bool isManualSave, float px,
-                             float py) {
+                             float py, bool liveOnly) {
     if (g_shutdown.load() || !isSafeName(entryId) || shotsDir.empty()) return "";
     ensureD3D12Hooks();  // lazy, rate limited (worker thread)
     Frame hd;
     bool have = isManualSave && takeLiveFrameFor(px, py, hd);
     Guard cg(g_captureLock);
     if (g_shutdown.load()) return "";
+    if (!have && liveOnly) return "";
     if (!have) {
         // On demand now (QuickSave / checkpoint / snapshot / no usable cache): next presented frame via the D3D12
         // hook, else a screen BitBlt; best of 2 attempts. BitBlt black (compositor hides the swapchain), not

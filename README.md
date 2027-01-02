@@ -49,6 +49,7 @@ mission. The mod calls the game's own code instead of imitating it, and adds wha
 - `A` asks before loading: checkpoint or base save for a Savegame+. `Y` opens favorite and delete; deleted saves stay in the
   trash for 72 hours.
 - QuickSave key (`F2`) and autosave history.
+- *Copy Autosaves While Playing* in the settings: off means no copies or screenshots of autosaves while you play. Only the latest is kept, copied when you pause or reach a mission checkpoint. The game still autosaves.
 - *Save Vault in Save / Load* in the settings: off brings back the game's own pages, Mission Replay stays.
 
 **Mission Replay**

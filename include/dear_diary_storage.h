@@ -82,9 +82,11 @@ struct LivePos {
     bool inVehicle = false;
     std::string clock;     // in-game "HH:MM"
     bool inWorld = true;   // false in pause menu / loading / cutscene fade
+    bool menuOpen = false; // the Save/Load screen is up: surely not a short stall of the game
 };
 
-enum class ShotKind { ManualSave, QuickSave, Autosave, Checkpoint, Snapshot };
+// AutosaveLate: an autosave copied from a menu. Only the last frame before the menu will do, never the screen.
+enum class ShotKind { ManualSave, QuickSave, Autosave, Checkpoint, Snapshot, AutosaveLate };
 
 // Screenshot hook: must write shots/<entryId>.jpg (+ _hd.jpg) and return "shots/<entryId>.jpg", or ""
 // on failure. Called on the caller's thread, after the save is already safe in the vault.
@@ -294,10 +296,17 @@ public:
     std::string setPage(int page);
     std::string setFilter(const std::string& query);
     std::string setStarredOnly(bool on);
+    // How the game's autosaves are copied while playing. Each one is copied `settleMs` after it was written, away from
+    // the game's own save work; with copyWhilePlaying off nothing is copied in the world and the newest one is only
+    // listed (from its header). Either way it is
+    // copied as soon as the player is out of the world, at a mission checkpoint and before a direct load. QuickSaves
+    // are never held. `leaveMs`: inWorld must stay false this long to count as out (an autosave stalls the game too).
+    void setAutosavePolicy(bool copyWhilePlaying, uint32_t settleMs, uint32_t leaveMs);
     std::string setAutosaveKeep(int n);  // 1/2/5/10, applied at the next autosave (P2-13)
 
     std::string toggleStar(const std::string& entryIdOrSlot);
     std::string setLabel(const std::string& entryIdOrSlot, const std::string& label);  // "" removes
+    std::string cancelQuickSaveTag();  // the announced QuickSave was not written
     std::string tagQuickSave();  // the next SARC0015 commit within 15 s is a QuickSave
     // Mounts a specific vault entry into a vanilla slot (reuses SARC0015 / an already-mounted SARC0000..0013,
     // or mounts into SARC0000) so the game's StartLoadSlot(slot) can load it directly without opening saveload_scene.

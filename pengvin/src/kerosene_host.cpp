@@ -78,6 +78,12 @@ const Text kTexts[] = {
     {"Keep Autosaves", "keep_autosaves", "Keep Autosaves",
      "How many autosaves the Vault keeps (starred ones are always kept).", "Autosave conservati",
      "Quanti salvataggi automatici tiene il Vault (quelli preferiti restano sempre)."},
+    {"Copy Autosaves While Playing", "copy_autosaves", "Copy Autosaves While Playing",
+     "On: every autosave goes into the Vault with its screenshot. Off: no copy or screenshot while you play; only the "
+     "latest autosave is kept, copied when you pause or reach a mission checkpoint. The game still autosaves.",
+     "Copia gli autosave mentre giochi",
+     "Acceso: ogni salvataggio automatico va nel Vault con la foto. Spento: nessuna copia o foto mentre giochi; resta solo "
+     "l'ultimo, copiato quando metti in pausa o arrivi a un checkpoint di missione. Il gioco salva comunque."},
     {"Native UI Language", "language", "Language",
      "Language of the Load Game and Mission Replay pages. Applies from the next time the game starts.", "Lingua",
      "Lingua delle pagine Carica partita e Replay Missioni. Vale dal prossimo avvio del gioco."},

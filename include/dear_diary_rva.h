@@ -208,6 +208,13 @@ constexpr uint64_t kGetSaveTypeRva = 0x028BB570;           // int (*)() — retu
 constexpr uint64_t kQueueManualSaveRva = 0x028B82D0;       // void (*)(int slot: 0..14, int saveType)
 constexpr uint64_t kQueueDirectLoadRva = 0x0289CD50;       // void (*)(int slot: 0..15)
 
+// The game's autosave task, started by _REQUEST_SCRIPT_SAVE (0x044817F0 -> 0x028BB500, update 0x028B80B0)
+constexpr uint64_t kAutosaveTaskRva = 0x078B2680;          // task*: +0x08 run (1 running, 0 done, 2 failed), +0x10 step
+constexpr uint64_t kSaveJobStateRva = 0x078CCD78;          // int32, 0 = no save job
+constexpr uint64_t kSaveQueueStateRva = 0x09DF77C4;        // int32, 0 = savegame queue idle
+constexpr uint64_t kSettingsRootRva = 0x0AAD3CE0;          // **(root + 8) vtable + 0x48: settings* (*)(this)
+constexpr uint64_t kSettingsAutosaveOff = 0x410;           // bool, Autosave in the game's settings
+
 // ---- Runtime TXD & grcTexture creation (disassembled from QR_CODE_TXD 0x01C99900 & xbs_splash.png 0x02258CC0) ----
 // Allows registering a native runtime TextureDictionary in g_TxdStore and binding CPU RGBA8 pixels to a
 // grcTexture* so native fwui UIImage controls render save screenshots + minimap directly inside Pause Menu.

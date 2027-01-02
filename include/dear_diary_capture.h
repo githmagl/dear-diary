@@ -99,8 +99,9 @@ void updateLiveFrameIfDue(bool inWorld, float px, float py);
 // (QuickSave, checkpoint, snapshot, empty cache) one on-demand capture is taken right now: the next presented
 // frame via the D3D12 hook, else one screen BitBlt ("" if black/uniform, or for BitBlt if the game is not in the
 // foreground). NaN px/py = position unknown (age check only).
+// liveOnly: no usable live frame -> no shot (never grabs the screen).
 std::string saveShotForEntry(const std::wstring& shotsDir, const std::string& entryId, bool isManualSave, float px,
-                             float py);
+                             float py, bool liveOnly = false);
 
 void invalidateLiveFrame();  // e.g. the DLL saw a Load: drop the cached frame immediately
 
@@ -110,6 +111,12 @@ void centerCrop16x9(int w, int h, int& x, int& y, int& cw, int& ch);
 bool resampleBgra(const Frame& src, int cx, int cy, int cw, int ch, int dw, int dh, Frame& out);
 bool toHd(const Frame& raw, Frame& hd);  // 16:9 centre crop + resample to 1920x1080
 Quality frameQuality(const Frame& f);
+// Live frame for a save. beforePause: taken certainly before the pause menu. Only then a soft picture (close-up, plain
+// room) is known to be the game: the sharpness gate is there to refuse the blurred background of the menu. Blank and
+// nearly black frames (the fade after a death) stay refused.
+inline bool usableLiveFrame(const Quality& q, bool beforePause) {
+    return q.ok || (beforePause && !q.uniform && q.mean >= kMinMean);
+}
 bool takeLiveFrameFor(float px, float py, Frame& out, uint64_t* ageMs = nullptr);
 
 // Leonida minimap (replaces the daemon's PIL generate_leonida_minimap): 640x480, 2 km grid, landmark halos,

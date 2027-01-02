@@ -23,7 +23,7 @@
 //   3. Auto-Open Save Screen on Empty Slot (first "New Save" slot focused).
 //   4. Vanilla-Compatible Multi-Page Browsing: 14-slot pages swapped in/out of SARC0000..SARC0013 (SARC0014
 //      stays empty for "New Save"), 100% vanilla save compatibility.
-//   5. QuickSave Hotkey (default F2: F2 / F3 / F1 / Off) during gameplay (MISC::_QUEUE_SAVEGAME_OPERATION).
+//   5. QuickSave Hotkey (default F2: F2 / F3 / F1 / Off) during gameplay (_REQUEST_SCRIPT_SAVE, dear_diary_game_save.h).
 //   6. Mission Checkpoints: auto-recorded, replayed from "Replay Missioni" (Replay sandbox or Story Resume,
 //      character, loadout) or cycled per slot in Save/Load.
 //   7. Optional save notification toast (in RAM, straight from the storage call that produced it).
@@ -48,6 +48,7 @@
 #include "natives.h"
 #include "dear_diary_capture.h"
 #include "dear_diary_checkpoint.h"
+#include "dear_diary_game_save.h"
 #include "dear_diary_image.h"
 #include "dear_diary_loadout.h"
 #include "dear_diary_phrases.h"
@@ -162,7 +163,7 @@ void resetBaseline();
 }  // namespace deardiary_lab
 #endif  // DEARDIARY_ENABLE_LAB
 
-#define DEARDIARY_VERSION "3.8.5"  // also in pengvin/mod.toml
+#define DEARDIARY_VERSION "3.8.6"  // also in pengvin/mod.toml
 
 namespace {
 
@@ -297,6 +298,7 @@ bool g_standaloneScriptReg = false;
 // Settings (persisted by Kerosene via item_set_saved)
 std::atomic<bool> g_optOverlay{true};
 std::atomic<bool> g_optTitles{true};
+std::atomic<bool> g_optCopyAutosaves{true};  // off: the newest autosave is copied only on pause / checkpoint / load
 std::atomic<bool> g_optLiveShot{true};  // pre-pause live frame for manual saves (RAM only)
 std::atomic<bool> g_optAutoEmptySlot{true};
 std::atomic<bool> g_optToast{true};
@@ -1550,7 +1552,7 @@ void storageLogSink(const char* line) {
 }
 
 void captureLogSink(const char* line) {
-    if (line) logf("capture: %s", line);
+    if (line) logf("%s", line);
 }
 
 void replayUiLogSink(const char* line) {
@@ -1605,7 +1607,8 @@ deardiary_storage::LivePos liveposSnapshot(uint64_t nowMs) {
     lp.inWorld = g_liveInWorld;
     ReleaseSRWLockShared(&g_liveLock);
     const uint64_t lastTick = g_uiTickMs.load(std::memory_order_acquire);
-    if (lastTick == 0 || nowMs - lastTick > 400 || g_slOpenAtomic.load(std::memory_order_acquire)) lp.inWorld = false;
+    lp.menuOpen = g_slOpenAtomic.load(std::memory_order_acquire);
+    if (lastTick == 0 || nowMs - lastTick > 400 || lp.menuOpen) lp.inWorld = false;
     return lp;
 }
 
@@ -1614,14 +1617,15 @@ deardiary_storage::LivePos liveposSnapshot(uint64_t nowMs) {
 std::string captureShotForEntry(const std::string& entryId, deardiary_storage::ShotKind kind,
                                 const deardiary_storage::LivePos& pos) {
     const float nan = std::numeric_limits<float>::quiet_NaN();
-    const bool manual = kind == deardiary_storage::ShotKind::ManualSave && g_optLiveShot.load(std::memory_order_relaxed);
+    const bool late = kind == deardiary_storage::ShotKind::AutosaveLate;
+    const bool manual = (late || kind == deardiary_storage::ShotKind::ManualSave) && g_optLiveShot.load(std::memory_order_relaxed);
 #ifdef DEARDIARY_PENGVIN
     const std::wstring shotsDir = diaryDir() + L"shots/";
 #else
     const std::wstring shotsDir = diaryDir() + L"shots\\";
 #endif
     std::string rel = deardiary_capture::saveShotForEntry(shotsDir, entryId, manual,
-                                                          pos.valid ? pos.pos.x : nan, pos.valid ? pos.pos.y : nan);
+                                                          pos.valid ? pos.pos.x : nan, pos.valid ? pos.pos.y : nan, late);
     if (rel.empty()) logf("screenshot for %s failed (kind=%d, backend %s)", entryId.c_str(), int(kind), deardiary_capture::activeBackend());
     else logf("screenshot for %s -> %s (kind=%d, backend %s)", entryId.c_str(), rel.c_str(), int(kind), deardiary_capture::activeBackend());
     return rel;
@@ -2627,7 +2631,7 @@ bool onReplayUiLaunch(const deardiary_replay_ui::LaunchRequest& r, std::string& 
 }
 
 // Direct Save / Load executor (script fiber, triggered by native Partita > Salva / Carica)
-// op: 0 = idle, 1 = manual save to SARC0014, 2 = direct load of g_directSlSlot (0..15)
+// op: 0 = idle, 1 = save, 2 = direct load of g_directSlSlot (0..15)
 std::atomic<int> g_directSlOp{0};
 std::atomic<bool> g_directLoadPending{false};
 std::atomic<int> g_directSlSlot{14};
@@ -2637,6 +2641,87 @@ std::atomic<bool> g_directSlStarted{false};
 
 bool recordLiveCheckpointNow(bool fromQuickSave);
 void updateLivePos();
+
+#ifdef DD_RUNTIME
+constexpr uint64_t kNativeRequestScriptSave = 0xC558FB942845F764ull;  // _REQUEST_SCRIPT_SAVE
+
+// Script thread only, supported build only (cpReady())
+struct GameSaveEngine {
+    static int32_t i32(uint64_t addr) { return *reinterpret_cast<const volatile int32_t*>(addr); }
+    deardiary_save::TaskView view() const {
+        deardiary_save::TaskView v;
+        const uint64_t task = *reinterpret_cast<const volatile uint64_t*>(g_base + deardiary_rva::kAutosaveTaskRva);
+        if (!task) return v;
+        v.valid = true;
+        v.run = i32(task + 0x08);
+        v.step = i32(task + 0x10);
+        v.jobBusy = i32(g_base + deardiary_rva::kSaveJobStateRva) != 0 || i32(g_base + deardiary_rva::kSaveQueueStateRva) != 0;
+        return v;
+    }
+    bool request() const { return vh::invoke<BOOL>(kNativeRequestScriptSave) != 0; }
+    static volatile uint8_t* autosaveByte() {
+        using GetFn = uint64_t (DD_GAMEABI*)(uint64_t);
+        const uint64_t root = *reinterpret_cast<const uint64_t*>(g_base + deardiary_rva::kSettingsRootRva);
+        const uint64_t obj = root ? *reinterpret_cast<const uint64_t*>(root + 8) : 0;
+        if (!obj) return nullptr;
+        const uint64_t fn = *reinterpret_cast<const uint64_t*>(*reinterpret_cast<const uint64_t*>(obj) + 0x48);
+        const uint64_t settings = reinterpret_cast<GetFn>(fn)(obj);
+        return settings ? reinterpret_cast<volatile uint8_t*>(settings + deardiary_rva::kSettingsAutosaveOff) : nullptr;
+    }
+    bool autosaveOn() const {
+        const volatile uint8_t* b = autosaveByte();
+        return !b || *b == 1;
+    }
+    void setAutosave(bool on) const {
+        if (volatile uint8_t* b = autosaveByte()) *b = on ? 1 : 0;
+        logf("game save: Autosave setting %s for this save", on ? "on" : "back off");
+    }
+};
+GameSaveEngine g_gameSaveEngine;
+deardiary_save::GameSave<GameSaveEngine> g_gameSave(g_gameSaveEngine);
+
+// Save Game and the QuickSave key: the checkpoint during a mission (Savegame+), otherwise a real save of the game.
+void requestGameSave(const char* from) {
+    const bool en = isEnglishUi();
+    if (!cpReady()) {
+        logf("game save (%s): this game build is not supported", from);
+        queueToast(en ? "Not saved: this version of the game is not supported yet"
+                      : "Non salvato: questa versione del gioco non \xC3\xA8 ancora supportata");
+        return;
+    }
+    if (recordLiveCheckpointNow(true)) return;
+    const bool fresh = g_gameSave.start(GetTickCount64());
+    logf("game save (%s): %s", from, fresh ? "requested" : "already on its way");
+    if (std::strcmp(from, "menu") != 0) queueToast(en ? "Saving..." : "Salvataggio in corso...");  // the menu row says it itself
+}
+
+void tickGameSave() {
+    if (!g_gameSave.active()) return;
+    const bool en = isEnglishUi();
+    switch (g_gameSave.tick(GetTickCount64())) {
+        case deardiary_save::Event::None: break;
+        case deardiary_save::Event::Queued:
+            updateLivePos();
+            postOp([](deardiary_storage::Storage& s) { return s.tagQuickSave(); });
+            logf("game save: started by the game");
+            break;
+        case deardiary_save::Event::Saved:
+            logf("game save: written");
+            queueToast(en ? "Game saved" : "Partita salvata");
+            break;
+        case deardiary_save::Event::Refused:
+            logf("game save: refused by the game for %llus", (unsigned long long)(deardiary_save::kWaitMs / 1000));
+            queueToast(en ? "Not saved: the game does not allow saving right now"
+                          : "Non salvato: in questo momento il gioco non permette di salvare");
+            break;
+        case deardiary_save::Event::Failed:
+            logf("game save: FAILED");
+            postOp([](deardiary_storage::Storage& s) { return s.cancelQuickSaveTag(); });
+            queueToast(en ? "Not saved: the game could not write the save" : "Non salvato: il gioco non \xC3\xA8 riuscito a scrivere il salvataggio");
+            break;
+    }
+}
+#endif
 
 std::vector<deardiary_replay_ui::SaveItem> provideVaultSaves() {
     std::vector<deardiary_replay_ui::SaveItem> out;
@@ -2939,6 +3024,7 @@ void onReplayUiFocusPreview(const deardiary_replay_ui::PreviewTarget& pt) {
 void tickDirectSaveLoad() {
 #ifdef DD_RUNTIME
     deardiary_txd::tickOnGameThread();
+    if (g_base && !DLC::GET_IS_LOADING_SCREEN_ACTIVE()) tickGameSave();
     const int op = g_directSlOp.load(std::memory_order_acquire);
     if (op == 0) return;
     if (!g_base || DLC::GET_IS_LOADING_SCREEN_ACTIVE()) return;
@@ -2948,23 +3034,7 @@ void tickDirectSaveLoad() {
     g_directSlOp.store(0, std::memory_order_release);
     const int slot = g_directSlSlot.load(std::memory_order_relaxed);
     if (op == 1) {
-        // 2e Savegame+: if currently inside an active mission, save a playable mid-mission checkpoint!
-        if (cpReady()) {
-            const auto rt = deardiary_cp::getRuntimeInfo(g_base);
-            if (rt.activeMissionScript != 0 && rt.liveCheckpoint != 0) {
-                logf("direct save: in-mission detected (script=%08X cp=%08X) -> Savegame+ checkpoint",
-                     rt.activeMissionScript, rt.liveCheckpoint);
-                recordLiveCheckpointNow(true);
-                return;
-            }
-        }
-        updateLivePos();
-        postOp([](deardiary_storage::Storage& s) { return s.tagQuickSave(); });
-        const BOOL queued = MISC::_QUEUE_SAVEGAME_OPERATION(0);
-        logf("direct save: _QUEUE_SAVEGAME_OPERATION(0) -> %d", int(queued));
-        if (!queued) {
-            if (!recordLiveCheckpointNow(true)) queueToast("Salvataggio non disponibile ora");
-        }
+        requestGameSave("menu");
     } else if (op == 2) {
         using QueueLoadFn = void (DD_GAMEABI*)(int);
         logf("direct load: QueueDirectLoad(slot=%d)", slot);
@@ -3097,6 +3167,8 @@ DWORD WINAPI workerProc(LPVOID) {
             if (nowMs - lastStoragePollMs >= 350) {
                 lastStoragePollMs = nowMs;
                 std::string toast;
+                // An autosave stalls the script fiber for 0.5-1.3 s: that is not leaving the world.
+                g_storage.setAutosavePolicy(g_optCopyAutosaves.load(std::memory_order_relaxed), 2000, 1500);
                 try {
                     toast = g_storage.pollNewSaves(live, captureShotForEntry);
                 } catch (...) {
@@ -3485,18 +3557,11 @@ void triggerQuickSave(bool fromMenu) {
     if (g_nowSec - g_lastQuickSaveSec < 2.2) return;
     g_lastQuickSaveSec = g_nowSec;
 
-    updateLivePos();
-    postOp([](deardiary_storage::Storage& s) { return s.tagQuickSave(); });
-    const BOOL queued = MISC::_QUEUE_SAVEGAME_OPERATION(0);
-    logf("QuickSave triggered (fromMenu=%d) -> _QUEUE_SAVEGAME_OPERATION(0) = %d", int(fromMenu), int(queued));
-
-    if (!queued) {
-        // In-mission fallback: vanilla saves are blocked during missions, so record a playable Mission Checkpoint!
-        if (recordLiveCheckpointNow(true)) return;
-        if (g_api) notifyUser("Dear Diary: QuickSave non disponibile ora (nessun checkpoint attivo)");
-    } else if (g_api && fromMenu) {
-        notifyUser("Dear Diary: QuickSave avviato...");
-    }
+#ifdef DD_RUNTIME
+    requestGameSave(fromMenu ? "F4" : "key");
+#else
+    (void)fromMenu;
+#endif
 }
 
 void tickTriggerWarpFrame(double dt) {
@@ -3630,6 +3695,8 @@ void registerSaveLocations() {
         ++added;
     }
 }
+
+void KEROSENE_CALL onToggleCopyAutosaves(void*, int32_t v) { g_optCopyAutosaves.store(v != 0, std::memory_order_relaxed); }
 
 void KEROSENE_CALL onKeepAutosavesChanged(void*, int32_t idx) {
     static const int kKeepVals[] = {1, 2, 5, 10};
@@ -4599,6 +4666,11 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
         c, g_mainPage, "Keep Autosaves",
         "How many rolling autosaves to keep in the Vault without deleting (starred autosaves are always kept).",
         kKeepOpts, 4, 2, onKeepAutosavesChanged, nullptr);
+    KeroItem tCopyAuto = api->add_toggle(
+        c, g_mainPage, "Copy Autosaves While Playing",
+        "On = every autosave goes into the Vault with its screenshot. Off = no copy or screenshot while you play: only the "
+        "latest autosave is kept, copied when you pause or reach a mission checkpoint. The game still autosaves.",
+        1, onToggleCopyAutosaves, nullptr);
     static const char* const kLangOpts[] = {"Auto (OS)", "English", "Italiano"};
     KeroItem lLang = api->add_list(
         c, g_mainPage, "Native UI Language",
@@ -4625,7 +4697,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
 #endif
     if (hasSaved) {
         for (KeroItem it : {tOverlay, tInteractive, tTitles, tUnpause, tAutoCp, tAutoWarp, tAutoEmpty, tToast, tGamepad,
-                            lQsKey, lKeep, lLang, tShowAll, tReplaceSl}) {
+                            lQsKey, lKeep, tCopyAuto, lLang, tShowAll, tReplaceSl}) {
             api->item_set_saved(c, it, 1);
         }
     }

@@ -1577,6 +1577,7 @@ struct PendingVersion {
     uint64_t firstSeenMs = 0;
     uint64_t retryAfterMs = 0;
     bool boot = false;
+    LivePos pos;  // where the player was when it showed up
 };
 
 struct ContainerInfo {
@@ -2996,23 +2997,40 @@ struct Storage::Impl {
         return out;
     }
 
-    // Copy one container version into vault/<id>/ (via <id>.partial, flushed + verified). P0-2.
-    VaultResult vaultVersion(const std::string& cname, int vnum, const fs::path& vdir) {
+    // Header, slot, time and id of a container version. Empty slot = refused.
+    VaultResult identify(const std::string& cname, int vnum, const fs::path& vdir, int data) const {
         VaultResult r;
-        const std::vector<std::string> names = blobNames(vdir);
-        const int data = dataBlob(vdir, names);
         std::string head;
         if (data >= 0) fsx::readFile(vdir / std::to_string(data), head, 0x180);
         r.hdr = parseAsavHeader(head);
         const std::string prefix = cname.substr(0, cname.find('~'));
         r.slot = isValidSlotName(r.hdr.slot) ? r.hdr.slot : (isValidSlotName(prefix) ? prefix : "");  // P2-28
+        r.ts = (r.hdr.valid && r.hdr.unixTs > 1500000000u) ? int64_t(r.hdr.unixTs) : fsx::unixMtime(vdir);
+        r.id = fmtTime(r.ts, "%Y%m%d_%H%M%S") + "_" + r.slot + "_v" + std::to_string(vnum);
+        return r;
+    }
+
+    static SaveEntry entryFrom(const VaultResult& vr) {
+        SaveEntry e;
+        e.id = vr.id;
+        e.timestamp = fmtTime(vr.ts, "%Y-%m-%d %H:%M");
+        e.slot = vr.slot;
+        e.ver = vr.id.substr(vr.id.rfind('_') + 1);
+        e.mission = sanitizeField(vr.hdr.mission);
+        e.pct = vr.hdr.pct;
+        return e;
+    }
+
+    // Copy one container version into vault/<id>/ (via <id>.partial, flushed + verified). P0-2.
+    VaultResult vaultVersion(const std::string& cname, int vnum, const fs::path& vdir) {
+        const std::vector<std::string> names = blobNames(vdir);
+        const int data = dataBlob(vdir, names);
+        VaultResult r = identify(cname, vnum, vdir, data);
         if (r.slot.empty()) {
             logf("vault: refusing %s/v%d: invalid slot name", cname.c_str(), vnum);
             return r;
         }
-        r.ts = (r.hdr.valid && r.hdr.unixTs > 1500000000u) ? int64_t(r.hdr.unixTs) : fsx::unixMtime(vdir);
         const std::string tsPart = fmtTime(r.ts, "%Y%m%d_%H%M%S");
-        r.id = tsPart + "_" + r.slot + "_v" + std::to_string(vnum);
         if (!isSafeId(r.id)) {
             logf("vault: unsafe id '%s' refused", r.id.c_str());
             return r;
@@ -3142,7 +3160,7 @@ struct Storage::Impl {
 
     // A freshly vaulted version -> index entry, shot, mount map, pruning, restack. Returns the toast.
     std::string onVaulted(const VaultResult& vr, const std::string& prefix, bool boot, const LivePos* pos,
-                          const CaptureCallback* capture, bool allowRemount) {
+                          const CaptureCallback* capture, bool allowRemount, bool fromMenu = false) {
         publishDirty = true;
         if (vr.inTrash) return "";
         if (vr.existing) {
@@ -3152,13 +3170,7 @@ struct Storage::Impl {
             }
             return "";
         }
-        SaveEntry e;
-        e.id = vr.id;
-        e.timestamp = fmtTime(vr.ts, "%Y-%m-%d %H:%M");
-        e.slot = vr.slot;
-        e.ver = vr.id.substr(vr.id.rfind('_') + 1);
-        e.mission = sanitizeField(vr.hdr.mission);
-        e.pct = vr.hdr.pct;
+        SaveEntry e = entryFrom(vr);
         std::string kind = vr.slot == "SARC0015" ? "autosave" : "manual";
         bool isQs = false;
         if (prefix == "SARC0015" && quickSaveTagMs && nowMs() - quickSaveTagMs < uint64_t(kQuickSaveTagWindowMs)) {
@@ -3169,9 +3181,13 @@ struct Storage::Impl {
         e.kind = kind;
         if (!boot && pos && pos->valid) setEntryPos(e, *pos);
         kinds[e.id] = kind;
-        if (!boot && capture && *capture) {
+        // Copied from a menu: the last frame before it, and only if the player is still where the save was made.
+        const bool farFromSave = fromMenu && pos && pos->valid && lastLivePos.valid &&
+                                 std::hypot(pos->pos.x - lastLivePos.pos.x, pos->pos.y - lastLivePos.pos.y) > deardiary_capture::kLiveMaxDistM;
+        if (!boot && capture && *capture && !farFromSave) {
             try {
-                e.shotRel = sanitizeField((*capture)(e.id, shotKindFor(kind), pos ? *pos : LivePos{}));
+                e.shotRel = sanitizeField((*capture)(e.id, fromMenu ? ShotKind::AutosaveLate : shotKindFor(kind),
+                                                     fromMenu ? lastLivePos : pos ? *pos : LivePos{}));
             } catch (...) {
                 logf("capture callback threw for %s", e.id.c_str());
             }
@@ -3365,6 +3381,7 @@ struct Storage::Impl {
     // Pagination + vanilla mount (P0-1)
     // =================================================================================================
     std::string liveSarc15Id() const {
+        if (autosaveHeld) return "";  // SARC0015 already holds a newer autosave, not copied yet
         for (const SaveEntry& e : entries)
             if (e.slot == "SARC0015" && isVaultOk(e.id)) return e.id;
         return "";
@@ -3396,6 +3413,48 @@ struct Storage::Impl {
 
     // Vault a container version right now (command path). Requires the version to be settled: same
     // sizes as a pending stable observation, or unchanged over 250 ms and untouched for >= 1.5 s.
+    std::atomic<bool> copyWhilePlaying{true};
+    std::atomic<uint32_t> autosaveSettleMs{0}, leaveMs{0};
+    bool autosaveHeld = false;
+    SaveEntry heldEntry;  // the waiting autosave as listed before its copy; id empty = none
+    uint64_t outSinceMs = 0;
+
+    bool quickSaveExpected() const {
+        return quickSaveTagMs && nowMs() - quickSaveTagMs < uint64_t(kQuickSaveTagWindowMs);
+    }
+
+    // Copies the newest autosave now if it is still waiting. False: SARC0015 holds one that is not in the Vault.
+    bool vaultHeldAutosave() {
+        if (!savesRootFound) return true;
+        const std::string cname = containerDirName("SARC0015");
+        int maxV = -1;
+        fs::path vdir;
+        scanVersions(savesRoot / fs::u8path(cname), maxV, vdir);
+        if (maxV >= 0 && maxV > stateOf(cname) && !vaultNowIfSettled(cname, maxV, vdir)) return false;
+        autosaveHeld = false;
+        dropHeldEntry();
+        return true;
+    }
+
+    void dropHeldEntry() {
+        if (heldEntry.id.empty()) return;
+        heldEntry = SaveEntry{};
+        publishDirty = true;
+    }
+
+    // Lists the waiting autosave from its header alone. The id is the one vaultVersion will give it.
+    void listHeld(const ContainerInfo& ci, const LivePos& at) {
+        const std::string ver = "v" + std::to_string(ci.maxV);
+        if (!heldEntry.id.empty() && heldEntry.ver == ver) return;
+        const VaultResult r = identify(ci.cname, ci.maxV, ci.vdir, dataBlob(ci.vdir, blobNames(ci.vdir)));
+        dropHeldEntry();
+        if (r.slot.empty() || !isSafeId(r.id)) return;
+        heldEntry = entryFrom(r);
+        heldEntry.kind = "autosave";
+        if (at.valid) setEntryPos(heldEntry, at);
+        publishDirty = true;
+    }
+
     bool vaultNowIfSettled(const std::string& cname, int vnum, const fs::path& vdir) {
         VerSizes a;
         if (!statVersion(vdir, a)) return false;
@@ -3414,10 +3473,11 @@ struct Storage::Impl {
         }
         VaultResult vr = vaultVersion(cname, vnum, vdir);
         if (!vr.ok) return false;
+        const LivePos seen = pit != pending.end() && pit->second.vnum == vnum ? pit->second.pos : LivePos{};
         state[cname] = vnum;
         pending.erase(cname);
         stateDirty = true;
-        const LivePos* lp = (lastLivePos.valid && nowMs() - lastLivePosMs < 10000) ? &lastLivePos : nullptr;
+        const LivePos* lp = seen.valid ? &seen : (lastLivePos.valid && nowMs() - lastLivePosMs < 10000) ? &lastLivePos : nullptr;
         onVaulted(vr, cname.substr(0, cname.find('~')), false, lp, nullptr, false);
         logf("P0-1 guard: %s/v%d vaulted before remount (%s)", cname.c_str(), vnum, vr.id.c_str());
         return true;
@@ -4106,6 +4166,15 @@ struct Storage::Impl {
         return line;
     }
 
+    // For files rebuilt from scratch at every save: no flush to disk when nothing changed.
+    std::map<fs::path, std::string> lastWritten;
+    void writeIfChanged(const fs::path& p, const std::string& data) {
+        auto it = lastWritten.find(p);
+        if (it != lastWritten.end() && it->second == data && fsx::pathExists(p)) return;
+        if (fsx::atomicWrite(p, data)) lastWritten[p] = data;
+        else lastWritten.erase(p);
+    }
+
     void writeIndex() {
         std::string out =
             "# Dear Diary index: id|timestamp|slot|ver|mission|pct|x|y|z|heading|region|district|place|dist|"
@@ -4467,7 +4536,7 @@ struct Storage::Impl {
             }
             out += line + "\n";
         }
-        fsx::atomicWrite(checkpointsPath, out);
+        writeIfChanged(checkpointsPath, out);
     }
 
     void writeActivePage() {
@@ -4476,7 +4545,7 @@ struct Storage::Impl {
                           std::to_string(totalMatching) + "|" + fq + "|" + (onlyStarred ? "1" : "0") + "|" +
                           std::to_string(autosaveKeep) + "\n";
         for (const auto& kv : mounted) out += "SLOT|" + kv.first + "|" + kv.second + "\n";
-        fsx::atomicWrite(activePagePath, out);
+        writeIfChanged(activePagePath, out);
     }
 
     void writeArmedFile() {
@@ -5297,6 +5366,9 @@ struct Storage::Impl {
         if (!publishDirty) return;
         publishDirty = false;
         std::vector<SaveEntry> es = entries;
+        const bool listed = !heldEntry.id.empty() && !findEntry(heldEntry.id);
+        if (listed)
+            es.insert(std::find_if(es.begin(), es.end(), [&](const SaveEntry& e) { return e.id < heldEntry.id; }), heldEntry);
         for (SaveEntry& e : es) refreshDerived(e);
         std::vector<CheckpointRec> cs;
         cs.reserve(cps.size());
@@ -5314,7 +5386,7 @@ struct Storage::Impl {
         ps.autosaveKeep = autosaveKeep;
         ps.includeAutosavesInPages = includeAutosaves;
         ps.mountedSlotToId = mounted;
-        ps.liveAutosaveId = liveSarc15Id();
+        ps.liveAutosaveId = listed ? heldEntry.id : liveSarc15Id();
         ps.savesRootFound = savesRootFound;
         ps.savesRootStatus = savesRootStatus;
         ps.savesRootHow = savesRootHow;
@@ -5488,8 +5560,20 @@ struct Storage::Impl {
             }
         }
         reloadDataIfChanged(false);
+        const uint64_t tPoll = nowMs();
+        if (live.inWorld) outSinceMs = 0;
+        else if (!outSinceMs) outSinceMs = tPoll ? tPoll : 1;
+        const bool out = !live.inWorld && (live.menuOpen || tPoll - outSinceMs >= leaveMs.load(std::memory_order_relaxed));
+        bool held = false;
         // 1. scan + vault FIRST (P0-1: before any remount triggered below or by the next command)
         for (const ContainerInfo& ci : scanContainers()) {
+            // Lower than the last one seen: the game made the slot anew and counts from 1 again. Without this nothing
+            // written there would be copied until it caught up. A version already in the Vault is not copied twice.
+            if (ci.maxV < stateOf(ci.cname)) {
+                logf("%s counts again from v%d (was v%d)", ci.cname.c_str(), ci.maxV, stateOf(ci.cname));
+                state[ci.cname] = ci.maxV - 1;
+                stateDirty = true;
+            }
             if (ci.maxV <= stateOf(ci.cname)) {
                 pending.erase(ci.cname);
                 continue;
@@ -5504,6 +5588,9 @@ struct Storage::Impl {
                 p.firstSeenMs = t;
                 p.boot = !firstPollDone;
                 p.sizes = vs;
+                if (live.valid) p.pos = live;
+                else if (lastLivePos.valid && t - lastLivePosMs < 10000) p.pos = lastLivePos;
+                held = held || (ci.prefix == "SARC0015" && !p.boot);
                 continue;
             }
             if (!present || !(p.sizes == vs)) {
@@ -5515,6 +5602,13 @@ struct Storage::Impl {
             ++p.stableHits;
             const bool manifestOk = vs.hasM || t - p.firstSeenMs >= 10000;
             if (p.stableHits < 1 || !manifestOk) continue;
+            if (ci.prefix == "SARC0015" && !p.boot && !out && !quickSaveExpected() &&
+                (!copyWhilePlaying.load(std::memory_order_relaxed) ||
+                 t - p.firstSeenMs < autosaveSettleMs.load(std::memory_order_relaxed))) {
+                held = true;
+                if (!copyWhilePlaying.load(std::memory_order_relaxed)) listHeld(ci, p.pos);
+                continue;
+            }
             if (!vs.hasM) logf("%s/v%d: no manifest after 10 s, vaulting blobs 0 and 1 only", ci.cname.c_str(), ci.maxV);
             VaultResult vr = vaultVersion(ci.cname, ci.maxV, ci.vdir);
             if (!vr.ok) {
@@ -5525,21 +5619,28 @@ struct Storage::Impl {
                 continue;
             }
             const bool boot = p.boot;
+            const bool late = ci.prefix == "SARC0015" && out && sawInWorld;
+            const LivePos at = ci.prefix == "SARC0015" && p.pos.valid ? p.pos : live;
+            if (ci.prefix == "SARC0015") {
+                autosaveHeld = held = false;
+                dropHeldEntry();
+            }
             state[ci.cname] = ci.maxV;
             stateDirty = true;
             pending.erase(ci.cname);
-            std::string t2 = onVaulted(vr, ci.prefix, boot, &live, &capture, true);
+            std::string t2 = onVaulted(vr, ci.prefix, boot, &at, &capture, true, late);
             if (!t2.empty()) toast = t2;
             persist();  // each save is durable before the next one is looked at
         }
         firstPollDone = true;
+        autosaveHeld = held;
         // 2. mount points. The initial mount only realigns the slots with the persisted page (no-op when the
         //    disk already matches). Everything else waits until the game leaves the world: the pause menu /
         //    Save-Load screen freezes the UI fiber, so the remount lands before the Save/Load list is
         //    enumerated, and never under a list the player is looking at.
-        const bool leftWorld = sawInWorld && prevInWorld && !live.inWorld;
+        const bool leftWorld = sawInWorld && prevInWorld && out;
         if (live.inWorld) sawInWorld = true;
-        prevInWorld = live.inWorld;
+        prevInWorld = !out;
         if (needInitialMount) {
             needInitialMount = needRemount = false;
             mountPage(false);
@@ -5695,6 +5796,12 @@ std::string Storage::setStarredOnly(bool on) {
     DD_OP_END("")
 }
 
+void Storage::setAutosavePolicy(bool copyWhilePlaying, uint32_t settleMs, uint32_t leaveMs) {
+    d_->copyWhilePlaying.store(copyWhilePlaying, std::memory_order_relaxed);
+    d_->autosaveSettleMs.store(settleMs, std::memory_order_relaxed);
+    d_->leaveMs.store(leaveMs, std::memory_order_relaxed);
+}
+
 std::string Storage::setAutosaveKeep(int n) {
     DD_OP_BEGIN
     Impl& d = *d_;
@@ -5753,6 +5860,13 @@ std::string Storage::tagQuickSave() {
     DD_OP_END("")
 }
 
+std::string Storage::cancelQuickSaveTag() {
+    DD_OP_BEGIN
+    d_->quickSaveTagMs = 0;
+    return "";
+    DD_OP_END("")
+}
+
 int Storage::mountSaveForDirectLoad(const std::string& entryId, std::string& outErr) {
     DD_OP_BEGIN
     Impl& d = *d_;
@@ -5765,8 +5879,8 @@ int Storage::mountSaveForDirectLoad(const std::string& entryId, std::string& out
         outErr = "ID salvataggio non valido";
         return -1;
     }
-    // 1. Live autosave in SARC0015? Already on disk.
-    if (entryId == d.liveSarc15Id()) {
+    // 1. Live autosave in SARC0015? Already on disk, unless the game wrote a newer one there that is not in the Vault.
+    if (d.vaultHeldAutosave() && entryId == d.liveSarc15Id()) {
         const fs::path c15 = d.savesRoot / fs::u8path(containerDirName("SARC0015"));
         if (fsx::isDir(c15)) return 15;
     }
@@ -5848,6 +5962,7 @@ std::string Storage::recordCheckpoint(const CheckpointInput& in, const LivePos& 
     Impl& d = *d_;
     if (in.checkpointHash == 0 || in.missionScript == 0) return "";
     const std::string mhex = hex8(in.missionScript), chex = hex8(in.checkpointHash);
+    d.vaultHeldAutosave();  // the newest autosave may be the base, and the checkpoint is a moment worth keeping
     // P2-29: the save actually loaded (DLL hint) wins; else the newest vault save (daemon behaviour).
     const SaveEntry* base = nullptr;
     if (!in.baseSaveIdHint.empty()) {

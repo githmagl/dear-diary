@@ -779,6 +779,147 @@ static void testAutosaveBurst(const fs::path& base) {
     st.shutdown();
 }
 
+static void testAutosavePolicy(const fs::path& base) {
+    std::fprintf(stderr, "-- testAutosavePolicy\n");
+    clearEnvVars();
+    const fs::path larpData = base / "t10_larp";
+    const fs::path guid = larpData / "7952987A" / "saves" / "0009000000000001" / "00000000-0000-0000-0000-00007952987a";
+    const fs::path diary = base / "t10_diary";
+    setenv("LARP_DATA_DIR", larpData.string().c_str(), 1);
+    writePlayerVersion(guid, 1, "PLAYER");
+    writeMinimalCatalog(diary);
+    Storage st;
+    CHECK(st.init(diary, base / "none.txt"));
+    std::vector<std::pair<std::string, ShotKind>> shots;
+    const CaptureCallback capture = [&](const std::string& id, ShotKind k, const LivePos&) {
+        shots.push_back({id, k});
+        return "shots/" + id + ".jpg";
+    };
+    LivePos lp;
+    lp.valid = true;
+    lp.pos = Vec3{100.f, 200.f, 5.f};
+    LivePos paused = lp;
+    paused.inWorld = false;
+    auto poll = [&](const LivePos& p, int n) { for (int i = 0; i < n; ++i) st.pollNewSaves(p, capture); };
+    auto page = [&] {
+        std::vector<SaveEntry> e; std::vector<CheckpointRec> c; ArmedRec a; PageState p; MapBounds m;
+        st.getSnapshot(e, c, a, p, m);
+        return p;
+    };
+    auto copied = [&](const std::string& id) { return fs::exists(diary / "vault" / id / "0"); };
+    const uint32_t t0 = 1760000000u;
+    poll(lp, 2);
+
+    // copies on: later than the save, and a short stall of the game does not bring it forward
+    st.setAutosavePolicy(true, 400, 300);
+    writeSarcVersion(guid, "SARC0015", 1, "One", t0);
+    poll(lp, 3);
+    poll(paused, 3);
+    CHECK(entriesOf(st).empty() && shots.empty());
+    usleep(420 * 1000);
+    poll(lp, 1);
+    CHECK(entriesOf(st).size() == 1 && shots.size() == 1 && shots[0].second == ShotKind::Autosave);
+    const std::string one = entriesOf(st).front().id;
+    CHECK(copied(one) && page().liveAutosaveId == one);
+
+    // copies off: only listed, nothing copied, however long it takes
+    st.setAutosavePolicy(false, 0, 300);
+    writeSarcVersion(guid, "SARC0015", 2, "Two", t0 + 300);
+    poll(lp, 4);
+    writeSarcVersion(guid, "SARC0015", 3, "Three", t0 + 600);
+    poll(lp, 4);
+    CHECK(entriesOf(st).size() == 2 && entriesOf(st).front().ver == "v3" && entriesOf(st).front().kind == "autosave");
+    const std::string three = entriesOf(st).front().id;
+    CHECK(page().liveAutosaveId == three && !copied(three) && shots.size() == 1);
+    CHECK(readAll(diary / "index.txt").find(three) == std::string::npos);
+
+    // a stall is not a pause, a pause is
+    poll(paused, 2);
+    CHECK(!copied(three));
+    usleep(320 * 1000);
+    poll(paused, 1);
+    CHECK(copied(three) && entriesOf(st).size() == 2 && page().liveAutosaveId == three);
+    CHECK(shots.size() == 2 && shots[1].second == ShotKind::AutosaveLate);
+    CHECK(entriesOf(st).front().hasPos && entriesOf(st).front().shotRel == "shots/" + three + ".jpg");
+
+    // far from where the save was made: no picture, the position is the one of the save
+    poll(lp, 1);
+    writeSarcVersion(guid, "SARC0015", 4, "Four", t0 + 900);
+    poll(lp, 2);
+    LivePos far = lp;
+    far.pos.x = 900.f;
+    poll(far, 2);
+    far.inWorld = false;
+    far.menuOpen = true;  // the Save/Load screen: no need to wait
+    poll(far, 1);
+    CHECK(copied(entriesOf(st).front().id) && entriesOf(st).front().ver == "v4" && shots.size() == 2);
+    CHECK(entriesOf(st).front().pos.x == 100.f);
+
+    // a checkpoint starts from the newest autosave, not from the last one copied
+    poll(lp, 1);
+    writeSarcVersion(guid, "SARC0015", 5, "Five", t0 + 1200);
+    poll(lp, 3);
+    const std::string five = entriesOf(st).front().id;
+    CHECK(!copied(five));
+    CheckpointInput in;
+    in.missionScript = 0x557D0EB1u;
+    in.checkpointHash = 0x33824F3Bu;
+    st.recordCheckpoint(in, lp, nullptr);
+    std::vector<SaveEntry> e; std::vector<CheckpointRec> c; ArmedRec a; PageState p; MapBounds m;
+    st.getSnapshot(e, c, a, p, m);
+    CHECK(copied(five) && c.size() == 1 && c[0].baseSaveId == five);
+
+    // loading: SARC0015 is used for the autosave it holds, never for an older one
+    writeSarcVersion(guid, "SARC0015", 6, "Six", t0 + 1500);
+    poll(lp, 3);
+    std::string err;
+    CHECK(st.mountSaveForDirectLoad(five, err) != 15 && err.empty());
+    CHECK(st.mountSaveForDirectLoad(entriesOf(st).front().id, err) == 15 && entriesOf(st).front().ver == "v6");
+
+    // a QuickSave never waits
+    st.tagQuickSave();
+    writeSarcVersion(guid, "SARC0015", 7, "Seven", t0 + 1800);
+    poll(lp, 3);
+    CHECK(entriesOf(st).front().kind == "quicksave" && copied(entriesOf(st).front().id));
+
+    // the game made the slot anew: versions start from 1 again and are still copied, once each
+    const size_t before = entriesOf(st).size();
+    for (const auto& c : fs::directory_iterator(guid))
+        if (c.path().filename().string().rfind("SARC0015", 0) == 0) { fs::remove_all(c.path()); break; }
+    st.tagQuickSave();
+    writeSarcVersion(guid, "SARC0015", 1, "Anew", t0 + 1900);
+    poll(lp, 4);
+    CHECK(entriesOf(st).size() == before + 1 && entriesOf(st).front().ver == "v1");
+    CHECK(entriesOf(st).front().kind == "quicksave" && copied(entriesOf(st).front().id));
+    poll(lp, 4);
+    CHECK(entriesOf(st).size() == before + 1);
+
+    // the game closed while one was waiting: copied at the next start
+    writeSarcVersion(guid, "SARC0015", 8, "Eight", t0 + 2100);
+    poll(lp, 3);
+    CHECK(!copied(entriesOf(st).front().id));
+    st.shutdown();
+    Storage again;
+    CHECK(again.init(diary, base / "none.txt"));
+    again.setAutosavePolicy(false, 0, 300);
+    for (int i = 0; i < 3; ++i) again.pollNewSaves(lp, nullptr);
+    CHECK(entriesOf(again).front().ver == "v8" && copied(entriesOf(again).front().id));
+    again.shutdown();
+}
+
+// The picture taken before the pause: a dark close-up is the game, the same softness after the pause is the menu.
+static void testLiveFrameGate() {
+    deardiary_capture::Quality sharp, soft, fade, black;
+    sharp.ok = true;
+    soft.edge = 5.6, soft.mean = 59.0, soft.maxStd = 44.0;  // measured in the game, bathroom mirror
+    fade.edge = 2.7, fade.mean = 5.3, fade.maxStd = 20.0;  // measured in the game, dying in a mission
+    black.uniform = true;
+    CHECK(deardiary_capture::usableLiveFrame(sharp, true) && deardiary_capture::usableLiveFrame(sharp, false));
+    CHECK(deardiary_capture::usableLiveFrame(soft, true) && !deardiary_capture::usableLiveFrame(soft, false));
+    CHECK(!deardiary_capture::usableLiveFrame(fade, true));
+    CHECK(!deardiary_capture::usableLiveFrame(black, true) && !deardiary_capture::usableLiveFrame(black, false));
+}
+
 int main() {
     setLogSink(quietLog);
     const fs::path tmp = fs::temp_directory_path() / "dd_test_save_safety";
@@ -794,6 +935,8 @@ int main() {
     testSymlinksToSameFolderCertain(tmp);
     testBlobsOfOtherMods(tmp);
     testAutosaveBurst(tmp);
+    testAutosavePolicy(tmp);
+    testLiveFrameGate();
 
     fs::remove_all(tmp);
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "OK", g_ok + g_fail, g_fail);
